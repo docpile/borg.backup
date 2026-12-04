@@ -1440,6 +1440,322 @@ get_physical_boot_disks() {
     printf '%s\n' "${disks[@]+"${disks[@]}"}" | awk 'NF && !seen[$0]++'
 }
 
+detect_uefi_bootloader_id() {
+    local root_dir="${1:-/}"
+    local os_rel="${root_dir%/}/etc/os-release"
+    local os_id=""
+    if [ -f "$os_rel" ]; then
+        os_id=$(awk -F= '$1=="ID" {gsub(/["'\'']/, "", $2); print tolower($2); exit}' "$os_rel" 2>/dev/null || true)
+    fi
+    case "$os_id" in
+        ubuntu|debian|fedora|rocky|almalinux|centos|arch|kali|pop|linuxmint)
+            echo "$os_id"
+            ;;
+        opensuse*|sles)
+            echo "opensuse"
+            ;;
+        rhel)
+            echo "redhat"
+            ;;
+        *)
+            echo "GRUB"
+            ;;
+    esac
+}
+
+is_secure_boot_enabled() {
+    [ -d /sys/firmware/efi ] || return 1
+    local sb_var
+    sb_var=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -n1 || true)
+    if [ -r "$sb_var" ]; then
+        local last_byte
+        last_byte=$(od -An -t u1 "$sb_var" 2>/dev/null | awk '{v=$NF} END {print v+0}')
+        [ "$last_byte" = "1" ] && return 0 || return 1
+    fi
+    if command -v mokutil >/dev/null 2>&1; then
+        mokutil --sb-state 2>/dev/null | grep -qi "SecureBoot enabled" && return 0
+    fi
+    return 1
+}
+
+find_live_esp_device() {
+    # Returns "<device> <uuid>" for the live UEFI EFI System Partition (ESP)
+    local dev="" uuid=""
+    local mp
+    for mp in /boot/efi /efi; do
+        dev=$(findmnt -n -t noautofs -o SOURCE "$mp" 2>/dev/null | sed 's/\[.*\]//' | head -n1 || true)
+        if [ -n "$dev" ] && [ -b "$dev" ]; then
+            uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null | head -n1 || true)
+            echo "$dev $uuid"
+            return 0
+        fi
+    done
+
+    # Fallback: locate unmounted GPT ESP by standard GUID (c12a7328-f81f-11d2-ba4b-00a0c93ec93b)
+    dev=$(lsblk -p -n -r -o NAME,PARTTYPE,FSTYPE 2>/dev/null | awk '
+        tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" && tolower($3) ~ /^vfat|fat/ { print $1; exit }
+    ' || true)
+    if [ -n "$dev" ] && [ -b "$dev" ]; then
+        uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null | head -n1 || true)
+        echo "$dev $uuid"
+        return 0
+    fi
+    return 1
+}
+
+convert_bios_to_uefi_in_chroot() {
+    local stage_dir="$1"
+    local dry_run="${2:-false}"
+
+    [ -d "/sys/firmware/efi" ] || return 0
+
+    local arch efi_target deb_arch dnf_arch
+    arch=$(uname -m)
+    if [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; then
+        efi_target="arm64-efi"
+        deb_arch="arm64"
+        dnf_arch="aa64"
+    else
+        efi_target="x86_64-efi"
+        deb_arch="amd64"
+        dnf_arch="x64"
+    fi
+
+    local sb_on=false
+    is_secure_boot_enabled && sb_on=true
+
+    # 1. Verify at least one staged kernel supports CONFIG_EFI_STUB (inject host kernel if not)
+    local cfg has_efi_kernel=false has_any_cfg=false
+    for cfg in "$stage_dir"/boot/config-*; do
+        [ -f "$cfg" ] || continue
+        has_any_cfg=true
+        if grep -qE '^CONFIG_EFI_STUB=y' "$cfg" 2>/dev/null; then
+            has_efi_kernel=true
+            break
+        fi
+    done
+    if [ "$has_any_cfg" = true ] && [ "$has_efi_kernel" = false ]; then
+        print_msg "[BIOS->UEFI] Staged kernel lacks CONFIG_EFI_STUB=y. Injecting running UEFI host kernel ($(uname -r))..."
+        inject_host_kernel_and_firmware "$stage_dir" "always"
+    fi
+
+    # 2. Detect whether the staged archive needs BIOS -> UEFI bootloader conversion
+    local needs_conversion=false
+    local reasons=()
+
+    if [ ! -f "$stage_dir/usr/lib/grub/${efi_target}/modinfo.sh" ] && [ ! -f "$stage_dir/usr/lib/grub2/${efi_target}/modinfo.sh" ]; then
+        needs_conversion=true
+        reasons+=("missing ${efi_target} GRUB modules")
+    fi
+    if ! chroot "$stage_dir" /bin/sh -c 'command -v efibootmgr >/dev/null 2>&1'; then
+        needs_conversion=true
+        reasons+=("missing efibootmgr")
+    fi
+    if chroot "$stage_dir" /bin/sh -c 'command -v dpkg-query >/dev/null 2>&1'; then
+        if chroot "$stage_dir" dpkg-query -W -f='${Status}' grub-pc 2>/dev/null | grep -q "install ok installed"; then
+            needs_conversion=true
+            reasons+=("legacy grub-pc installed")
+        fi
+        if [ "$sb_on" = true ] && ! chroot "$stage_dir" /bin/sh -c 'ls /usr/lib/shim/shim*.efi* >/dev/null 2>&1'; then
+            needs_conversion=true
+            reasons+=("Secure Boot enabled but shim-signed missing")
+        fi
+    fi
+
+    if [ "$needs_conversion" = false ]; then
+        print_msg "[BIOS->UEFI] Staged archive already has UEFI bootloader packages (${efi_target})."
+        return 0
+    fi
+
+    print_msg "[BIOS->UEFI] BIOS backup on UEFI host detected (${reasons[*]}). Converting staged OS to UEFI..."
+
+    local conv_ok=false
+    if chroot "$stage_dir" /bin/sh -c 'command -v apt-get >/dev/null 2>&1'; then
+        if chroot "$stage_dir" /bin/sh -c "
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            export PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+            if command -v debconf-set-selections >/dev/null 2>&1; then
+                echo 'grub-efi-${deb_arch} grub2/force_efi_extra_removable boolean true' | debconf-set-selections 2>/dev/null || true
+                echo 'grub-pc grub-pc/install_devices_empty boolean true' | debconf-set-selections 2>/dev/null || true
+            fi
+            dpkg --configure -a || true
+            apt-get update -qq
+            pkgs='grub-efi-${deb_arch} grub-efi-${deb_arch}-bin efibootmgr dosfstools'
+            if apt-cache show grub-efi-${deb_arch}-signed >/dev/null 2>&1; then
+                pkgs=\"\$pkgs grub-efi-${deb_arch}-signed\"
+            fi
+            if apt-cache show shim-signed >/dev/null 2>&1; then
+                pkgs=\"\$pkgs shim-signed\"
+            fi
+            # Install UEFI GRUB packages (automatically replaces conflicting grub-pc)
+            apt-get install -yqq -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' \$pkgs
+            # Purge leftover legacy BIOS grub-pc packages so future apt upgrades never attempt MBR writes
+            apt-get purge -yqq grub-pc grub-pc-bin 2>/dev/null || true
+            rm -rf /boot/grub/i386-pc 2>/dev/null || true
+        "; then
+            conv_ok=true
+        fi
+    elif chroot "$stage_dir" /bin/sh -c 'command -v dnf >/dev/null 2>&1'; then
+        if chroot "$stage_dir" /bin/sh -c "
+            set -e
+            export PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+            dnf install -y -q grub2-efi-${dnf_arch} grub2-efi-${dnf_arch}-modules shim-${dnf_arch} efibootmgr dosfstools
+        "; then
+            conv_ok=true
+        fi
+    elif chroot "$stage_dir" /bin/sh -c 'command -v zypper >/dev/null 2>&1'; then
+        if chroot "$stage_dir" /bin/sh -c "
+            set -e
+            zypper --non-interactive install grub2-${efi_target} shim efibootmgr dosfstools
+        "; then
+            conv_ok=true
+        fi
+    elif chroot "$stage_dir" /bin/sh -c 'command -v pacman >/dev/null 2>&1'; then
+        if chroot "$stage_dir" /bin/sh -c "
+            set -e
+            pacman -Sy --noconfirm --needed grub efibootmgr dosfstools
+        "; then
+            conv_ok=true
+        fi
+    fi
+
+    if [ "$conv_ok" = true ]; then
+        print_msg "[BIOS->UEFI] Successfully converted staged OS packages to UEFI (${efi_target})."
+        return 0
+    fi
+
+    # Offline / EOL-repo fallback: use running UEFI host's GRUB + schedule post-boot package cleanup
+    print_msg "[BIOS->UEFI][WARNING] In-chroot UEFI package conversion failed (offline or EOL repo?)."
+    if [ "$sb_on" = true ] && ! ls /usr/lib/shim/shim*.efi* /boot/efi/EFI/*/shim*.efi >/dev/null 2>&1; then
+        die "Secure Boot is ENABLED on this UEFI host, but shim-signed could not be installed in the archive. Disable Secure Boot in firmware or restore network/APT access before retrying."
+    fi
+
+    if { command -v grub-install >/dev/null 2>&1 || command -v grub2-install >/dev/null 2>&1; } \
+       && { [ -d "/usr/lib/grub/${efi_target}" ] || [ -d "/usr/lib/grub2/${efi_target}" ]; }; then
+        print_msg "[BIOS->UEFI] Falling back to running host's UEFI GRUB (${efi_target}) pre-swap and scheduling post-boot grub-efi package convergence."
+        USE_HOST_GRUB_INSTALL=true
+
+        if [ -d "$stage_dir/etc/systemd/system" ] && chroot "$stage_dir" /bin/sh -c 'command -v apt-get >/dev/null 2>&1'; then
+            mkdir -p "$stage_dir/usr/local/bin" "$stage_dir/etc/systemd/system/multi-user.target.wants"
+            cat <<EOF > "$stage_dir/usr/local/bin/finish-uefi-convert-once.sh"
+#!/bin/bash
+until ping -c 1 1.1.1.1 >/dev/null 2>&1 || ping -c 1 8.8.8.8 >/dev/null 2>&1; do sleep 5; done
+export DEBIAN_FRONTEND=noninteractive
+echo 'grub-efi-${deb_arch} grub2/force_efi_extra_removable boolean true' | debconf-set-selections 2>/dev/null || true
+echo 'grub-pc grub-pc/install_devices_empty boolean true' | debconf-set-selections 2>/dev/null || true
+apt-get update -qq && apt-get install -yqq grub-efi-${deb_arch} grub-efi-${deb_arch}-signed shim-signed efibootmgr dosfstools || true
+apt-get purge -yqq grub-pc grub-pc-bin 2>/dev/null || true
+systemctl disable finish-uefi-convert-once.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/finish-uefi-convert-once.service "\$0"
+EOF
+            chmod +x "$stage_dir/usr/local/bin/finish-uefi-convert-once.sh"
+            cat <<'EOF' > "$stage_dir/etc/systemd/system/finish-uefi-convert-once.service"
+[Unit]
+Description=One-time BIOS-to-UEFI Package Convergence
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/finish-uefi-convert-once.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            ln -sf /etc/systemd/system/finish-uefi-convert-once.service "$stage_dir/etc/systemd/system/multi-user.target.wants/finish-uefi-convert-once.service"
+        fi
+        return 0
+    fi
+
+    die "Cannot convert BIOS backup to UEFI: package install failed inside chroot and live host lacks ${efi_target} GRUB modules. Live system is untouched."
+}
+
+verify_uefi_boot_ready() {
+    [ -d "/sys/firmware/efi" ] || return 0
+    local bl_id="${1:-$(detect_uefi_bootloader_id "/")}"
+    local arch efi_fallback_bin
+    arch=$(uname -m)
+    [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] && efi_fallback_bin="BOOTAA64.EFI" || efi_fallback_bin="BOOTX64.EFI"
+
+    print_msg "[Verify] Auditing UEFI boot chain before reboot (bootloader-id: ${bl_id})..."
+
+    if ! mountpoint -q /boot/efi 2>/dev/null; then
+        echo "[Verify][ERROR] /boot/efi is not mounted!" >&2
+        return 1
+    fi
+
+    # 1. Verify EFI binary presence (vendor path or universal fallback path)
+    local found_efi=""
+    found_efi=$(find /boot/efi/EFI -maxdepth 2 -type f \( -iname "shim*.efi" -o -iname "grub*.efi" -o -iname "$efi_fallback_bin" -o -iname "systemd-boot*.efi" \) 2>/dev/null | head -n1 || true)
+    if [ -z "$found_efi" ]; then
+        echo "[Verify][ERROR] No bootable .efi binary found under /boot/efi/EFI!" >&2
+        return 1
+    fi
+
+    # 2. If Secure Boot is ON, enforce signed shim presence
+    if is_secure_boot_enabled; then
+        if ! find /boot/efi/EFI -maxdepth 2 -type f \( -iname "shim*.efi" -o -iname "$efi_fallback_bin" \) 2>/dev/null | grep -qi "shim\|${efi_fallback_bin}"; then
+            echo "[Verify][ERROR] Secure Boot is ENABLED but no signed shim binary was found on /boot/efi!" >&2
+            return 1
+        fi
+        if ! ls /boot/efi/EFI/"${bl_id}"/shim*.efi /boot/efi/EFI/*/shim*.efi >/dev/null 2>&1; then
+            echo "[Verify][WARNING] Secure Boot is ENABLED and no shim*.efi exists under /boot/efi/EFI/* - firmware may reject unsigned GRUB." >&2
+            return 1
+        fi
+    fi
+
+    # 3. systemd-boot check (if GRUB is absent)
+    if [ ! -f /boot/grub/grub.cfg ] && [ ! -f /boot/grub2/grub.cfg ]; then
+        if [ -d /boot/efi/loader/entries ] && ls /boot/efi/loader/entries/*.conf >/dev/null 2>&1; then
+            echo " -> Verified systemd-boot entries."
+            return 0
+        fi
+        echo "[Verify][ERROR] Neither /boot/grub/grub.cfg nor /boot/grub2/grub.cfg exists!" >&2
+        return 1
+    fi
+
+    # 4. Confirm main grub.cfg contains actual boot entries
+    local main_cfg="/boot/grub/grub.cfg"
+    [ ! -f "$main_cfg" ] && main_cfg="/boot/grub2/grub.cfg"
+    if ! grep -q "menuentry " "$main_cfg" 2>/dev/null; then
+        echo "[Verify][ERROR] $main_cfg has no menuentry blocks!" >&2
+        return 1
+    fi
+
+    # 5. Verify/auto-heal ESP stub /boot/efi/EFI/<bl_id>/grub.cfg UUID (used by Ubuntu/Debian signed GRUB)
+    local expected_boot_uuid expected_prefix
+    if mountpoint -q /boot 2>/dev/null; then
+        expected_boot_uuid=$(findmnt -n -t noautofs -o UUID /boot 2>/dev/null | head -n1 || true)
+        expected_prefix="/grub"
+        [ ! -f /boot/grub/grub.cfg ] && [ -f /boot/grub2/grub.cfg ] && expected_prefix="/grub2"
+    else
+        expected_boot_uuid=$(findmnt -n -t noautofs -o UUID / 2>/dev/null | head -n1 || true)
+        expected_prefix="/boot/grub"
+        [ ! -f /boot/grub/grub.cfg ] && [ -f /boot/grub2/grub.cfg ] && expected_prefix="/boot/grub2"
+    fi
+
+    local stub_cfg="/boot/efi/EFI/${bl_id}/grub.cfg"
+    if [ -n "$expected_boot_uuid" ] && [ -d "/boot/efi/EFI/${bl_id}" ]; then
+        if [ ! -f "$stub_cfg" ] || ! grep -Fq "$expected_boot_uuid" "$stub_cfg" 2>/dev/null; then
+            echo " -> [Self-Heal] Writing verified ESP GRUB stub ($stub_cfg -> UUID=${expected_boot_uuid}, prefix=${expected_prefix})..."
+            cat <<EOF > "$stub_cfg"
+search.fs_uuid ${expected_boot_uuid} root
+set prefix=(\$root)'${expected_prefix}'
+configfile \$prefix/grub.cfg
+EOF
+        fi
+    fi
+
+    echo " -> Verified EFI binary: $found_efi"
+    echo " -> Verified GRUB config: $main_cfg"
+    if command -v efibootmgr >/dev/null 2>&1; then
+        echo " -> Current UEFI NVRAM BootOrder:"
+        efibootmgr -v 2>/dev/null | head -n 15 || true
+    fi
+    return 0
+}
+
 verify_stage_architecture() {
     local stage_dir="$1"
     local host_arch
@@ -1497,7 +1813,7 @@ reconcile_usrmerge() {
 
 check_ext4_grub_compat() {
     local stage_dir="$1"
-    USE_HOST_GRUB_INSTALL=false
+    USE_HOST_GRUB_INSTALL="${USE_HOST_GRUB_INSTALL:-false}"
 
     local needs_new_grub=false
     local mnt src fstype feats
@@ -1601,8 +1917,14 @@ heal_fstab_and_storage() {
     live_boot_fs=$(findmnt -n -t noautofs -o FSTYPE /boot 2>/dev/null | head -n1 || true)
     live_boot_opts=$(findmnt -n -t noautofs -o OPTIONS /boot 2>/dev/null | head -n1 || true)
 
-    live_efi_uuid=$(findmnt -n -t noautofs -o UUID /boot/efi 2>/dev/null | head -n1 || true)
-    live_efi_fs=$(findmnt -n -t noautofs -o FSTYPE /boot/efi 2>/dev/null | head -n1 || true)
+    local esp_info esp_dev
+    esp_info=$(find_live_esp_device || true)
+    esp_dev="${esp_info%% *}"
+    live_efi_uuid="${esp_info#* }"
+    [ "$live_efi_uuid" = "$esp_dev" ] && live_efi_uuid=""
+    live_efi_fs=""
+    [ -n "$esp_dev" ] && live_efi_fs=$(blkid -s TYPE -o value "$esp_dev" 2>/dev/null | head -n1 || echo "vfat")
+    [ -z "$live_efi_fs" ] && [ -n "$live_efi_uuid" ] && live_efi_fs="vfat"
     live_swap_uuid=$(blkid -t TYPE=swap -s UUID -o value 2>/dev/null | head -n1 || true)
 
     _patch_fstab_mount() {
@@ -1624,7 +1946,7 @@ heal_fstab_and_storage() {
                                     gsub(/,errors=remount-ro|errors=remount-ro,/, "", $4)
                                     if ($4 == "errors=remount-ro" || $4 == "") $4 = "defaults"
                                 } else if (fs == "vfat") {
-                                    $4 = "umask=0077"
+                                    $4 = "umask=0077,nofail"
                                 }
                             }
                             if (subvol != "" && $4 !~ /subvol=/) {
@@ -1635,10 +1957,11 @@ heal_fstab_and_storage() {
                 ' "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
             else
                 # Live host has a separate mountpoint (e.g. /boot or /boot/efi) missing from archive fstab
-                local opts="defaults"
-                [ "$fs" = "vfat" ] && opts="umask=0077"
+                local opts="defaults" passno="2"
+                [ "$fs" = "vfat" ] && { opts="umask=0077,nofail"; passno="1"; }
+                [ "$mp" = "/boot/efi" ] && [ ! -x "$stage_dir/sbin/fsck.vfat" ] && [ ! -x "$stage_dir/usr/sbin/fsck.vfat" ] && passno="0"
                 [ -n "$subvol" ] && opts="${opts},${subvol}"
-                echo "UUID=${uuid} ${mp} ${fs:-auto} ${opts} 0 2" >> "$fstab"
+                echo "UUID=${uuid} ${mp} ${fs:-auto} ${opts} 0 ${passno}" >> "$fstab"
             fi
         else
             # Live host does NOT have this separate mountpoint; disable stale archive entry
@@ -2034,6 +2357,7 @@ rebuild_initramfs_and_grub_in_chroot() {
 
 install_live_bootloader() {
     local mode="${1:-full}" # full | modules-only | cfg-only
+    local bl_id="${2:-$(detect_uefi_bootloader_id "/")}"
     local arch
     arch=$(uname -m)
     local efi_target="x86_64-efi"
@@ -2054,13 +2378,27 @@ install_live_bootloader() {
     if [ "$mode" != "cfg-only" ]; then
         [ -z "$grub_inst" ] && return 1
         if [ -d "/sys/firmware/efi" ]; then
-            print_msg "UEFI boot detected. Installing GRUB for ${efi_target}..."
+            print_msg "UEFI boot detected. Installing GRUB for ${efi_target} (bootloader-id: ${bl_id})..."
+            mkdir -p /boot/efi
             if ! mountpoint -q /boot/efi; then
-                mount /boot/efi 2>/dev/null || echo "[WARNING] Failed to mount /boot/efi."
+                local esp_info esp_dev
+                esp_info=$(find_live_esp_device || true)
+                esp_dev="${esp_info%% *}"
+                mount /boot/efi 2>/dev/null \
+                    || { [ -n "$esp_dev" ] && mount "$esp_dev" /boot/efi 2>/dev/null; } \
+                    || { echo "[ERROR] Failed to mount /boot/efi." >&2; return 1; }
             fi
-            # Install both NVRAM entry and fallback removable path (\EFI\BOOT\BOOTX64.EFI)
-            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --recheck || true
-            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --removable --recheck || return 1
+            local -a sb_args=()
+            if is_secure_boot_enabled && "$grub_inst" --help 2>&1 | grep -q -- '--uefi-secure-boot'; then
+                sb_args+=(--uefi-secure-boot)
+            fi
+            # 1. Install vendor EFI path (/EFI/<bl_id>/) + NVRAM entry (fallback to --no-nvram if firmware rejects writes)
+            if ! "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id="$bl_id" --recheck "${sb_args[@]+"${sb_args[@]}"}"; then
+                echo " -> [WARNING] UEFI NVRAM write failed; installing vendor EFI binaries with --no-nvram..."
+                "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id="$bl_id" --no-nvram --recheck "${sb_args[@]+"${sb_args[@]}"}" || return 1
+            fi
+            # 2. Also populate universal UEFI fallback path (\EFI\BOOT\BOOTX64.EFI) without clobbering NVRAM
+            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id="$bl_id" --removable --no-nvram --recheck "${sb_args[@]+"${sb_args[@]}"}" || return 1
         else
             print_msg "Legacy BIOS detected. Discovering all underlying physical boot disks..."
             local -a boot_disks=()
@@ -2105,6 +2443,7 @@ install_live_bootloader() {
 self_heal_live_bootloader() {
     local live_efi_uuid="${1:-}"
     local use_host_grub="${2:-false}"
+    local bl_id="${3:-$(detect_uefi_bootloader_id "/")}"
     local arch efi_target
     arch=$(uname -m)
     efi_target="x86_64-efi"
@@ -2143,11 +2482,11 @@ self_heal_live_bootloader() {
         if [ -d "/sys/firmware/efi" ]; then
             need_target_dir="$efi_target"
             if [ "$efi_target" = "arm64-efi" ]; then
-                apt_pkgs="grub2-common grub-efi-arm64-bin"
-                dnf_pkgs="grub2-efi-aa64 grub2-efi-aa64-modules"
+                apt_pkgs="grub2-common grub-efi-arm64 grub-efi-arm64-bin grub-efi-arm64-signed shim-signed efibootmgr dosfstools"
+                dnf_pkgs="grub2-efi-aa64 grub2-efi-aa64-modules shim-aa64 efibootmgr dosfstools"
             else
-                apt_pkgs="grub2-common grub-efi-amd64-bin"
-                dnf_pkgs="grub2-efi-x64 grub2-efi-x64-modules"
+                apt_pkgs="grub2-common grub-efi-amd64 grub-efi-amd64-bin grub-efi-amd64-signed shim-signed efibootmgr dosfstools"
+                dnf_pkgs="grub2-efi-x64 grub2-efi-x64-modules shim-x64 efibootmgr dosfstools"
             fi
         else
             need_target_dir="i386-pc"
@@ -2166,7 +2505,7 @@ self_heal_live_bootloader() {
            if command -v apt-get >/dev/null 2>&1; then
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update -qq 2>/dev/null || true
-                apt-get install -yqq $apt_pkgs 2>/dev/null || true
+                apt-get install -yqq $apt_pkgs 2>/dev/null || apt-get install -yqq grub2-common "grub-efi-${efi_target%%-*}-bin" efibootmgr 2>/dev/null || true
             elif command -v dnf >/dev/null 2>&1; then
                 dnf install -y -q $dnf_pkgs 2>/dev/null || true
             fi
@@ -2176,12 +2515,12 @@ self_heal_live_bootloader() {
 
     # 5. Retry standard installation first after cleanup/package repair
     if [ "$use_host_grub" = "true" ]; then
-        if install_live_bootloader "cfg-only"; then
+        if install_live_bootloader "cfg-only" "$bl_id" && verify_uefi_boot_ready "$bl_id"; then
             print_msg "[Self-Heal] Bootloader configuration recovery succeeded."
             return 0
         fi
     else
-        if install_live_bootloader "full"; then
+        if install_live_bootloader "full" "$bl_id" && verify_uefi_boot_ready "$bl_id"; then
             print_msg "[Self-Heal] Bootloader installation recovery succeeded."
             return 0
         fi
@@ -2198,8 +2537,9 @@ self_heal_live_bootloader() {
         inst_ok=true
     elif [ -n "$grub_inst" ]; then
         if [ -d "/sys/firmware/efi" ]; then
-            print_msg "[Self-Heal] Retrying UEFI GRUB with --no-nvram --removable (bypasses NVRAM/efibootmgr errors)..."
-            if "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --no-nvram --removable --recheck; then
+            print_msg "[Self-Heal] Retrying UEFI GRUB with --no-nvram --removable (bootloader-id: ${bl_id})..."
+            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id="$bl_id" --no-nvram --recheck || true
+            if "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id="$bl_id" --no-nvram --removable --recheck; then
                 inst_ok=true
             fi
         else
@@ -2224,7 +2564,7 @@ self_heal_live_bootloader() {
         elif command -v grub2-mkconfig >/dev/null 2>&1 && mkdir -p /boot/grub2 && grub2-mkconfig -o /boot/grub2/grub.cfg; then
             cfg_ok=true
         fi
-        if [ "$cfg_ok" = true ]; then
+        if [ "$cfg_ok" = true ] && verify_uefi_boot_ready "$bl_id"; then
             print_msg "[Self-Heal] Fallback bootloader recovery succeeded."
             return 0
         fi
@@ -2429,7 +2769,7 @@ do_restore_live() {
             local exit_rc=$?
             echo "$exit_rc" > "$rc_file" 2>/dev/null || true
             local m
-            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
+            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys/firmware/efi/efivars" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
                 if mountpoint -q "$m" 2>/dev/null; then
                     umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
                 fi
@@ -2475,14 +2815,27 @@ do_restore_live() {
         [ -z "$live_dns" ] && live_dns=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf 2>/dev/null | grep -E '^[0-9]' | grep -v '^127\.' | head -n 2 | paste -sd ',' - | sed 's/,/, /g' || true)
         if [ -z "$live_dns" ]; then live_dns="1.1.1.1, 8.8.8.8"; fi
 
-        local live_efi_uuid
-        live_efi_uuid=$(findmnt -n -t noautofs -o UUID /boot/efi 2>/dev/null | head -n1 || true)
+        local live_efi_dev="" live_efi_uuid=""
+        if [ -d "/sys/firmware/efi" ]; then
+            local esp_info
+            esp_info=$(find_live_esp_device || true)
+            live_efi_dev="${esp_info%% *}"
+            live_efi_uuid="${esp_info#* }"
+            [ "$live_efi_uuid" = "$live_efi_dev" ] && live_efi_uuid=""
+            # Ensure /boot/efi is mounted on the live host and ALWAYS protected from rsync --delete
+            mkdir -p /boot/efi
+            if ! mountpoint -q /boot/efi 2>/dev/null && [ -n "$live_efi_dev" ]; then
+                mount "$live_efi_dev" /boot/efi 2>/dev/null || die "UEFI host detected but failed to mount ESP ($live_efi_dev) at /boot/efi."
+            fi
+            mountpoint -q /boot/efi 2>/dev/null || die "UEFI host detected but no EFI System Partition (ESP) is mounted or discoverable at /boot/efi."
+            EXTRA_LIVE_PROTECT_PATHS+=("/boot/efi")
+        fi
 
         # 2.4 Pre-Flight Cleanup (unmount any stale binds before removing)
         print_msg "Purging stale staging areas to ensure accurate space calculations..."
         if [ -d "$stage_dir" ]; then
             local m
-            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
+            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys/firmware/efi/efivars" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
                 mountpoint -q "$m" 2>/dev/null && { umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true; }
             done
             chattr -R -i -a "$stage_dir" 2>/dev/null || true
@@ -2721,6 +3074,9 @@ EOF
         mount --bind /proc "$stage_dir/proc"
         mount --bind /sys "$stage_dir/sys"
         mount --bind /run "$stage_dir/run"
+        if [ -d "/sys/firmware/efi/efivars" ] && mountpoint -q /sys/firmware/efi/efivars 2>/dev/null; then
+            mount --bind /sys/firmware/efi/efivars "$stage_dir/sys/firmware/efi/efivars" 2>/dev/null || true
+        fi
 
         if [ ! -L "$stage_dir/etc/mtab" ]; then
             ln -sf /proc/self/mounts "$stage_dir/etc/mtab" 2>/dev/null || true
@@ -2729,13 +3085,25 @@ EOF
         # Smoke-test chroot execution before touching anything destructive
         chroot "$stage_dir" /bin/sh -c 'true' || die "Chroot smoke test failed! Archive userspace cannot execute on this kernel/architecture."
 
-        # Check ext4 feature compatibility vs staged GRUB version (e.g. Ubuntu 20.04/22.04 on 26.04)
-        check_ext4_grub_compat "$stage_dir"
-
+        # Provide real upstream DNS inside chroot (avoids dangling systemd-resolved stub)
         if [ -e "$stage_dir/etc/resolv.conf" ] || [ -L "$stage_dir/etc/resolv.conf" ]; then
             mv "$stage_dir/etc/resolv.conf" "$stage_dir/etc/resolv.conf.borgbak"
         fi
-        cp /etc/resolv.conf "$stage_dir/etc/resolv.conf" 2>/dev/null || true
+        if [ -s /run/systemd/resolve/resolv.conf ]; then
+            cp /run/systemd/resolve/resolv.conf "$stage_dir/etc/resolv.conf" 2>/dev/null || true
+        elif [ -s /etc/resolv.conf ]; then
+            cp -L /etc/resolv.conf "$stage_dir/etc/resolv.conf" 2>/dev/null || true
+        else
+            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$stage_dir/etc/resolv.conf"
+        fi
+
+        # Convert Legacy BIOS backup to UEFI packages BEFORE ext4/GRUB check & live overwrite
+        local staged_bl_id
+        staged_bl_id=$(detect_uefi_bootloader_id "$stage_dir")
+        convert_bios_to_uefi_in_chroot "$stage_dir" "$dry_run"
+
+        # Check ext4 feature compatibility vs staged GRUB version (e.g. Ubuntu 20.04/22.04 on 26.04)
+        check_ext4_grub_compat "$stage_dir"
 
         # PRE-SYNC: Dedicated /boot Partition Mapping (only in live mode; dry-run stays read-only on live /boot)
         if [ "$dry_run" = false ] && mountpoint -q /boot; then
@@ -2783,6 +3151,7 @@ EOF
             mv "$stage_dir/etc/resolv.conf.borgbak" "$stage_dir/etc/resolv.conf"
         fi
         umount "$stage_dir/run" 2>/dev/null || umount -l "$stage_dir/run" 2>/dev/null || true
+        mountpoint -q "$stage_dir/sys/firmware/efi/efivars" 2>/dev/null && { umount "$stage_dir/sys/firmware/efi/efivars" 2>/dev/null || umount -l "$stage_dir/sys/firmware/efi/efivars" 2>/dev/null || true; }
         umount "$stage_dir/sys" 2>/dev/null || umount -l "$stage_dir/sys" 2>/dev/null || true
         umount "$stage_dir/proc" 2>/dev/null || umount -l "$stage_dir/proc" 2>/dev/null || true
         umount "$stage_dir/dev/pts" 2>/dev/null || umount -l "$stage_dir/dev/pts" 2>/dev/null || true
@@ -2803,7 +3172,7 @@ EOF
         if [ "$USE_HOST_GRUB_INSTALL" = true ]; then
             if [ "$dry_run" = false ]; then
                 print_msg "[Self-Heal] Installing host GRUB 2.12+ binaries/modules BEFORE live swap..."
-                install_live_bootloader "modules-only" || die "Pre-swap host GRUB installation failed. Live system untouched."
+                install_live_bootloader "modules-only" "$staged_bl_id" || die "Pre-swap host GRUB installation failed. Live system untouched."
             fi
             EXTRA_LIVE_PROTECT_PATHS+=(
                 "/boot/grub/i386-pc" "/boot/grub/x86_64-efi" "/boot/grub/arm64-efi"
@@ -2969,13 +3338,13 @@ EOF
                 live_grub_success=true
             fi
         else
-            if install_live_bootloader "full"; then
+            if install_live_bootloader "full" "$staged_bl_id" && verify_uefi_boot_ready "$staged_bl_id"; then
                 live_grub_success=true
             fi
         fi
 
         if [ "$live_grub_success" = false ]; then
-            if self_heal_live_bootloader "$live_efi_uuid" "$USE_HOST_GRUB_INSTALL"; then
+            if self_heal_live_bootloader "$live_efi_uuid" "$USE_HOST_GRUB_INSTALL" "$staged_bl_id"; then
                 live_grub_success=true
             fi
         fi

@@ -13,7 +13,8 @@ set -u
 # CONFIGURATION INGESTION & SANITATION
 # ==============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-script_name="${0##*/}"
+script_name="${BASH_SOURCE[0]##*/}"
+SCRIPT_PATH="${SCRIPT_DIR}/${script_name}"
 CONFIG_FILE="$SCRIPT_DIR/${script_name}.config"
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -31,7 +32,8 @@ CONF_TARGET_MODE="${CONF_TARGET_MODE:-ssh}"
 if [ "$CONF_TARGET_MODE" = "ssh" ]; then
     if [[ "$CONF_REPO" == ssh://* ]] && [[ ! "$CONF_REPO" == *"@"* ]]; then
         raw_target="${CONF_REPO#ssh://}"
-        raw_host="${raw_target%%:*}"
+        raw_host="${raw_target%%/*}"
+        raw_host="${raw_host%%:*}"
         raw_user="${raw_host%%.*}"
         CONF_REPO="ssh://${raw_user}@${raw_target}"
     fi
@@ -44,7 +46,11 @@ export BORG_REPO="$CONF_REPO"
 export BORG_PASSPHRASE="$CONF_PASSPHRASE"
 
 if [ "$CONF_TARGET_MODE" = "ssh" ]; then
-    export BORG_RSH="ssh -i $CONF_SSH_KEY -p 23 -o StrictHostKeyChecking=accept-new"
+    _rsh_port_opt=""
+    _repo_hostpart="${CONF_REPO#*://}"
+    _repo_hostpart="${_repo_hostpart%%/*}"
+    [[ "$_repo_hostpart" != *":"* && "$_repo_hostpart" == *"your-storagebox.de"* ]] && _rsh_port_opt="-p 23"
+    export BORG_RSH="ssh -i $CONF_SSH_KEY ${_rsh_port_opt} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
 else
     export BORG_RSH="" # Not needed for local mounts
 fi
@@ -55,25 +61,101 @@ fi
 
 send_ntfy_warning() {
     local message="${1:-}"
-    if [[ -n "${NTFY_SERVER:-}" && -n "${NTFY_TOPIC:-}" ]]; then
+    local sync_mode="${2:-async}"
+    if [[ -n "${NTFY_SERVER:-}" && -n "${NTFY_TOPIC:-}" ]] && command -v curl >/dev/null 2>&1; then
         local title="Borg Backup Alert: ${CONF_MACHINE_NAME:-Unknown}"
-        curl -s -X POST "${NTFY_SERVER}/${NTFY_TOPIC}" \
-            --connect-timeout 5 \
-            --max-time 10 \
-            -H "Title: ${title}" \
-            -H "Priority: high" \
-            -H "Tags: rotating_light,warning" \
-            -d "${message}" > /dev/null 2>&1 & disown
+        local url="${NTFY_SERVER%/}/${NTFY_TOPIC#/}"
+        if [ "$sync_mode" = "sync" ]; then
+            curl -s -X POST "$url" \
+                --connect-timeout 3 --max-time 5 \
+                -H "Title: ${title}" -H "Priority: high" -H "Tags: rotating_light,warning" \
+                -d "${message}" > /dev/null 2>&1 || true
+        else
+            curl -s -X POST "$url" \
+                --connect-timeout 5 --max-time 10 \
+                -H "Title: ${title}" -H "Priority: high" -H "Tags: rotating_light,warning" \
+                -d "${message}" > /dev/null 2>&1 & disown
+        fi
     fi
 }
 
 die() { 
     echo -e "\n[FATAL ERROR] $1" >&2
-    send_ntfy_warning "FATAL ERROR: $1"
+    send_ntfy_warning "FATAL ERROR: $1" "sync"
     exit 1; 
 }
 
-print_msg() { echo -e "\n=============================================================================\n[$(date '+%Y-%m-%d %H:%M:%S')] => $1 \n"; }
+_NOINDENT_MARK=$'\034'
+_INDENT_ACTIVE=false
+_INDENT_OUT_PID=""
+_INDENT_ERR_PID=""
+
+print_msg() {
+    local prefix=""
+    [ "${_INDENT_ACTIVE:-false}" = true ] && prefix="$_NOINDENT_MARK"
+    echo -e "${prefix}[$(date '+%Y-%m-%d %H:%M:%S')] => $1 "
+}
+
+indent_stream() {
+    if sed -u '' </dev/null 2>/dev/null; then
+        sed -u -e "s/^${_NOINDENT_MARK}//; t" -e 's/^./    &/'
+    else
+        local line
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" == "${_NOINDENT_MARK}"* ]]; then
+                printf '%s\n' "${line#"$_NOINDENT_MARK"}"
+            elif [ -z "$line" ]; then
+                printf '\n'
+            else
+                printf '    %s\n' "$line"
+            fi
+        done
+    fi
+}
+
+start_auto_indent() {
+    [ "${_INDENT_ACTIVE:-false}" = true ] && return 0
+    exec {ORIG_STDOUT_FD}>&1 {ORIG_STDERR_FD}>&2
+    exec 1> >(indent_stream 1>&"$ORIG_STDOUT_FD" 2>&"$ORIG_STDERR_FD")
+    _INDENT_OUT_PID=$!
+    exec 2> >(indent_stream 1>&"$ORIG_STDERR_FD" 2>&"$ORIG_STDERR_FD")
+    _INDENT_ERR_PID=$!
+    _INDENT_ACTIVE=true
+}
+
+stop_auto_indent() {
+    [ "${_INDENT_ACTIVE:-false}" = true ] || return 0
+    _INDENT_ACTIVE=false
+    exec 1>&"$ORIG_STDOUT_FD" 2>&"$ORIG_STDERR_FD"
+    exec {ORIG_STDOUT_FD}>&- {ORIG_STDERR_FD}>&-
+    [ -n "${_INDENT_OUT_PID:-}" ] && wait "$_INDENT_OUT_PID" 2>/dev/null || true
+    [ -n "${_INDENT_ERR_PID:-}" ] && wait "$_INDENT_ERR_PID" 2>/dev/null || true
+    _INDENT_OUT_PID=""
+    _INDENT_ERR_PID=""
+}
+
+read() {
+    if [ "${_INDENT_ACTIVE:-false}" = true ]; then
+        local -a args=()
+        local has_prompt=false
+        while [ $# -gt 0 ]; do
+            if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
+                has_prompt=true
+                args+=("-p" "    $2")
+                shift 2
+            else
+                args+=("$1")
+                shift
+            fi
+        done
+        if [ "$has_prompt" = true ]; then
+            sleep 0.05
+            builtin read "${args[@]}" 2>&"$ORIG_STDERR_FD"
+            return $?
+        fi
+    fi
+    builtin read "$@"
+}
 
 
 safe_apt_install() {
@@ -84,6 +166,9 @@ safe_apt_install() {
         echo -e "\n[WARNING] APT simulation detected that the following installation will remove existing system packages:" >&2
         echo "$sim_output" | grep -A 15 "REMOVED" >&2
         echo "" >&2
+        if [ ! -t 0 ]; then
+            die "Aborted in non-interactive mode to protect the server from package removal."
+        fi
         read -p "Do you want to proceed and allow these package removals? (y/N) " -n 1 -r
         echo "" >&2
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
@@ -104,20 +189,26 @@ cleanup_temp_swap() {
         unset BORG_TMP_SWAP
     fi
 }
-trap cleanup_temp_swap EXIT INT TERM QUIT
+on_script_exit() {
+    cleanup_temp_swap
+    stop_auto_indent
+}
+trap on_script_exit EXIT
+trap 'on_script_exit; exit 130' INT TERM QUIT
+
 
 setup_temp_swap() {
 
     local mem_avail
-    mem_avail=$(free -m | awk '/^Mem:/{print $7}')
+    mem_avail=$(LC_ALL=C free -m | awk '/^Mem:/{print $7}')
     local swap_free
-    swap_free=$(free -m | awk '/^Swap:/{print $4}')
-    local total_headroom=$((mem_avail + swap_free))
+    swap_free=$(LC_ALL=C free -m | awk '/^Swap:/{print $4}')
+    local total_headroom=$(( ${mem_avail:-0} + ${swap_free:-0} ))
     
     if [ "$total_headroom" -lt 1024 ]; then
         print_msg "Low memory headroom detected (${total_headroom}MB). Verifying disk space for temporary swap..."
         local free_space_mb
-        free_space_mb=$(df -m /var/tmp | awk 'NR==2 {print $4}')
+        free_space_mb=$(df -P -m /var/tmp | awk 'NR==2 {print $4}')
         
         # Require at least 1GB (1024MB) to remain free on the disk after swap creation
         local disk_buffer_mb=1024
@@ -132,10 +223,24 @@ setup_temp_swap() {
             
             print_msg "Creating ${actual_swap_mb}MB temporary swap file to prevent Borg OOM (Exit Code 137)..."
             export BORG_TMP_SWAP="/var/tmp/borg_tmp_swap_$(date +%s).img"
+            local swap_active=false
             if fallocate -l "${actual_swap_mb}M" "$BORG_TMP_SWAP" 2>/dev/null || dd if=/dev/zero of="$BORG_TMP_SWAP" bs=1M count="$actual_swap_mb" status=none; then
                 chmod 600 "$BORG_TMP_SWAP"
-                mkswap "$BORG_TMP_SWAP" >/dev/null 2>&1
-                swapon "$BORG_TMP_SWAP" 2>/dev/null
+                if mkswap "$BORG_TMP_SWAP" >/dev/null 2>&1 && swapon "$BORG_TMP_SWAP" 2>/dev/null; then
+                    swap_active=true
+                else
+                    # XFS/Btrfs reject fallocate-backed swapfiles: retry with CoW disabled + dd
+                    rm -f "$BORG_TMP_SWAP" 2>/dev/null || true
+                    : > "$BORG_TMP_SWAP"
+                    chattr +C "$BORG_TMP_SWAP" 2>/dev/null || true
+                    chmod 600 "$BORG_TMP_SWAP"
+                    if dd if=/dev/zero of="$BORG_TMP_SWAP" bs=1M count="$actual_swap_mb" status=none \
+                       && mkswap "$BORG_TMP_SWAP" >/dev/null 2>&1 && swapon "$BORG_TMP_SWAP" 2>/dev/null; then
+                        swap_active=true
+                    fi
+                fi
+            fi
+            if [ "$swap_active" = true ]; then
                 print_msg "Temporary swap active (${actual_swap_mb}MB)."
             else
                 print_msg "[WARNING] Failed to initialize temporary swap. Backup may fail."
@@ -163,7 +268,11 @@ garbage_collector() {
 }
 
 sync_borg_version() {
-    if command -v borg >/dev/null 2>&1; then
+    if [ -n "${CONF_BORG_REMOTE_PATH:-}" ]; then
+        export BORG_REMOTE_PATH="$CONF_BORG_REMOTE_PATH"
+        return 0
+    fi
+    if [ "$CONF_TARGET_MODE" = "ssh" ] && [[ "$CONF_REPO" == *"your-storagebox.de"* ]] && command -v borg >/dev/null 2>&1; then
         local ver
         ver=$(borg --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1)
         if [ -n "$ver" ]; then
@@ -182,12 +291,19 @@ setup_ssh_connection() {
     local ssh_dir
     ssh_dir=$(dirname "$CONF_SSH_KEY")
     mkdir -p "$ssh_dir"
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh
 
     # Safely extract variables
     local repo_target="${CONF_REPO#*://}"
     repo_target="${repo_target%%/*}"
-    local borg_port="${repo_target##*:}"
-    local auth_host="${repo_target%:*}"
+    local borg_port auth_host
+    if [[ "$repo_target" == *":"* ]]; then
+        borg_port="${repo_target##*:}"
+        auth_host="${repo_target%:*}"
+    else
+        borg_port="22"
+        auth_host="$repo_target"
+    fi
     local file_port="22" 
 
     local ssh_user
@@ -207,6 +323,15 @@ setup_ssh_connection() {
         apt-get update -qq && safe_apt_install sshpass
     fi
 
+    _ensure_known_host() {
+        local port="$1" host="$2"
+        local lookup="$host"
+        [ "$port" != "22" ] && lookup="[${host}]:${port}"
+        if ! ssh-keygen -F "$lookup" >/dev/null 2>&1; then
+            ssh-keyscan -p "$port" "$host" >> ~/.ssh/known_hosts 2>/dev/null || true
+        fi
+    }
+
     local vault_path=".ssh/vault_${CONF_MACHINE_NAME}_id"
     local key_needs_vaulting="false"
 
@@ -215,7 +340,7 @@ setup_ssh_connection() {
         export SSHPASS="$CONF_SSH_PASSWORD"
         
         # Pre-scan port 22 to prevent sshpass stalling
-        ssh-keyscan -p "$file_port" "$ssh_host" >> ~/.ssh/known_hosts 2>/dev/null
+        _ensure_known_host "$file_port" "$ssh_host"
         
         if sshpass -e scp -P "$file_port" -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -q "${ssh_user}@${ssh_host}:${vault_path}" "$CONF_SSH_KEY" >/dev/null 2>&1; then
             print_msg "Success! Private key recovered from Hetzner Vault."
@@ -228,17 +353,24 @@ setup_ssh_connection() {
         fi
     fi
 
+    # Ensure matching .pub exists (prevents wiping authorized_keys if vault lacked .pub)
+    if [ -f "$CONF_SSH_KEY" ] && [ ! -s "${CONF_SSH_KEY}.pub" ]; then
+        ssh-keygen -y -f "$CONF_SSH_KEY" | sed "s/$/ borg-${CONF_MACHINE_NAME}/" > "${CONF_SSH_KEY}.pub" \
+            || die "Failed to derive public key from $CONF_SSH_KEY."
+        chmod 644 "${CONF_SSH_KEY}.pub"
+    fi
+
     print_msg "Testing passwordless SSH connection on Port ${borg_port}..."
     
     if ! ssh -i "$CONF_SSH_KEY" -p "$borg_port" -o StrictHostKeyChecking=accept-new -o BatchMode=yes "${ssh_user}@${ssh_host}" pwd >/dev/null 2>&1; then
         print_msg "Key not recognized. Installing safely via SSH/SCP (Password Enabled)..."
 
         export SSHPASS="$CONF_SSH_PASSWORD"
-        ssh-keyscan -p "$file_port" "$ssh_host" >> ~/.ssh/known_hosts 2>/dev/null
+        _ensure_known_host "$file_port" "$ssh_host"
         
-        local tmp_keys="/tmp/auth_keys_$(date +%s)"
-        local clean_keys="/tmp/clean_keys_$(date +%s)"
-        touch "$tmp_keys"
+        local tmp_keys clean_keys
+        tmp_keys=$(mktemp) && chmod 600 "$tmp_keys"
+        clean_keys=$(mktemp) && chmod 600 "$clean_keys"
 
         # 1. Prepare remote directory
         sshpass -e ssh -p "$file_port" -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no "${ssh_user}@${ssh_host}" mkdir .ssh >/dev/null 2>&1 || true
@@ -246,7 +378,7 @@ setup_ssh_connection() {
 
         # 2. Download, clean, and prepare authorized_keys
         sshpass -e scp -P "$file_port" -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -q "${ssh_user}@${ssh_host}:.ssh/authorized_keys" "$tmp_keys" >/dev/null 2>&1 || true
-        grep -v "borg-${CONF_MACHINE_NAME}$" "$tmp_keys" > "$clean_keys" || true
+        awk -v target="borg-${CONF_MACHINE_NAME}" '$NF != target' "$tmp_keys" > "$clean_keys" || true
         cat "${CONF_SSH_KEY}.pub" >> "$clean_keys"
 
         # 3. Upload authorized_keys
@@ -270,6 +402,7 @@ setup_ssh_connection() {
         fi
 
         rm -f "$tmp_keys" "$clean_keys"
+        unset SSHPASS
 
         if ! ssh -i "$CONF_SSH_KEY" -p "$borg_port" -o StrictHostKeyChecking=accept-new -o BatchMode=yes "${ssh_user}@${ssh_host}" pwd >/dev/null 2>&1; then
             die "Key upload succeeded, but the key was rejected by Hetzner on Port $borg_port."
@@ -279,6 +412,7 @@ setup_ssh_connection() {
     else
         print_msg "Passwordless SSH connection is already working."
     fi
+    unset SSHPASS
 }
 
 do_housekeeping() {
@@ -295,8 +429,14 @@ do_housekeeping() {
     
     local repo_target="${CONF_REPO#*://}"
     repo_target="${repo_target%%/*}"
-    local borg_port="${repo_target##*:}"
-    local auth_host="${repo_target%:*}"
+    local borg_port auth_host
+    if [[ "$repo_target" == *":"* ]]; then
+        borg_port="${repo_target##*:}"
+        auth_host="${repo_target%:*}"
+    else
+        borg_port="22"
+        auth_host="$repo_target"
+    fi
 
     local ssh_user
     local ssh_host
@@ -308,15 +448,27 @@ do_housekeeping() {
         ssh_user="${ssh_host%%.*}"
     fi
     
-    local base_path="${CONF_REPO_BASE#*./}"
+    local base_path
+    if [ -n "${CONF_REPO_BASE:-}" ]; then
+        base_path="${CONF_REPO_BASE#*./}"
+    else
+        base_path="$(dirname "${CONF_REPO#*./}")"
+    fi
     
     print_msg "Fetching active machine repositories via SSH..."
-    local active_machines
-    active_machines=$(ssh -p "$borg_port" -i "$CONF_SSH_KEY" -o StrictHostKeyChecking=accept-new "${ssh_user}@${ssh_host}" ls -1 "$base_path" 2>/dev/null | tr -d '\r' | grep -v "^${script_name}$")
+    local active_machines raw_ls
+    if ! raw_ls=$(ssh -p "$borg_port" -i "$CONF_SSH_KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes "${ssh_user}@${ssh_host}" ls -1 "$base_path" 2>/dev/null); then
+        die "Failed to list remote repositories at '$base_path'. Aborting housekeeping to protect SSH keys."
+    fi
+    active_machines=$(printf '%s\n' "$raw_ls" | tr -d '\r' | grep -Fxv -- "$script_name" || true)
+    if [ -z "$active_machines" ]; then
+        die "No repositories detected at '$base_path'. Aborting housekeeping to avoid purging valid SSH keys."
+    fi
     
     print_msg "Fetching authorized_keys via SCP..."
-    local tmp_keys="/tmp/auth_keys_$(date +%s)"
-    local clean_keys="/tmp/clean_keys_$(date +%s)"
+    local tmp_keys clean_keys
+    tmp_keys=$(mktemp) && chmod 600 "$tmp_keys"
+    clean_keys=$(mktemp) && chmod 600 "$clean_keys"
     
     scp -P "$borg_port" -i "$CONF_SSH_KEY" -o StrictHostKeyChecking=accept-new -q "${ssh_user}@${ssh_host}:.ssh/authorized_keys" "$tmp_keys" 2>/dev/null || touch "$tmp_keys"
     
@@ -374,7 +526,11 @@ do_install() {
         fi
 
         apt-get update -qq && safe_apt_install borgbackup mariadb-client rsync fuse3
-        safe_apt_install python3-llfuse python3-pyfuse3 2>/dev/null || safe_apt_install python3-llfuse 2>/dev/null || true
+        if apt-cache show python3-pyfuse3 >/dev/null 2>&1; then
+            safe_apt_install python3-pyfuse3 || true
+        elif apt-cache show python3-llfuse >/dev/null 2>&1; then
+            safe_apt_install python3-llfuse || true
+        fi
 
         sync_borg_version
 
@@ -384,18 +540,20 @@ do_install() {
         local remote_script_path="${CONF_LOCAL_REPO_BASE}/${script_name}"
 
         print_msg "Checking master script status on Local Storage..."
-        if [ ! -f "$remote_script_path" ]; then
+        if [ "$(readlink -f "$SCRIPT_PATH")" = "$(readlink -f "$remote_script_path" 2>/dev/null || echo "")" ]; then
+            echo " -> Skipped: Running directly from local storage master copy."
+        elif [ ! -f "$remote_script_path" ]; then
             echo " -> Master script is missing on local storage. Seeding now..."
-            cp "$0" "$remote_script_path"
+            cp "$SCRIPT_PATH" "$remote_script_path"
             chmod +x "$remote_script_path"
             echo " -> Success: Master script copied to local storage."
         else
-            if ! cmp -s "$0" "$remote_script_path"; then
+            if ! cmp -s "$SCRIPT_PATH" "$remote_script_path"; then
                 echo " -> Master script exists, but your LOCAL version is different."
                 read -p "Do you want to update the master version on local storage? (y/N) " -n 1 -r
                 echo
                 if [[ $REPLY =~ ^[Yy]$ ]]; then
-                    cp "$0" "$remote_script_path"
+                    cp "$SCRIPT_PATH" "$remote_script_path"
                     chmod +x "$remote_script_path"
                     echo " -> Success: Master script updated on local storage."
                 else
@@ -424,7 +582,11 @@ do_install() {
 
 
     apt-get update -qq && safe_apt_install borgbackup openssh-client mariadb-client rsync sshpass fuse3
-    safe_apt_install python3-llfuse python3-pyfuse3 2>/dev/null || safe_apt_install python3-llfuse 2>/dev/null || true
+    if apt-cache show python3-pyfuse3 >/dev/null 2>&1; then
+        safe_apt_install python3-pyfuse3 || true
+    elif apt-cache show python3-llfuse >/dev/null 2>&1; then
+        safe_apt_install python3-llfuse || true
+    fi
 
     setup_ssh_connection
     sync_borg_version
@@ -432,8 +594,14 @@ do_install() {
     print_msg "Preparing remote directory structure"
     local repo_target="${CONF_REPO#*://}"
     repo_target="${repo_target%%/*}"
-    local borg_port="${repo_target##*:}"
-    local auth_host="${repo_target%:*}"
+    local borg_port auth_host
+    if [[ "$repo_target" == *":"* ]]; then
+        borg_port="${repo_target##*:}"
+        auth_host="${repo_target%:*}"
+    else
+        borg_port="22"
+        auth_host="$repo_target"
+    fi
     
     local ssh_user
     local ssh_host
@@ -454,18 +622,18 @@ do_install() {
     print_msg "Checking master script status on Hetzner..."
     if ! ssh -p "$borg_port" -i "$CONF_SSH_KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -q "${ssh_user}@${ssh_host}" stat "$remote_script_path" >/dev/null 2>&1; then
         echo " -> Master script is missing on Hetzner. Seeding now..."
-        rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$0" "${ssh_user}@${ssh_host}:${remote_script_path}"
+        rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$SCRIPT_PATH" "${ssh_user}@${ssh_host}:${remote_script_path}"
         echo " -> Success: Master script copied to Hetzner."
     else
         local needs_push
-        needs_push=$(rsync -tui --dry-run -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$0" "${ssh_user}@${ssh_host}:${remote_script_path}" 2>/dev/null || true)
+        needs_push=$(rsync -tui --dry-run -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$SCRIPT_PATH" "${ssh_user}@${ssh_host}:${remote_script_path}" 2>/dev/null || true)
         
         if [ -n "$needs_push" ]; then
             echo " -> Master script exists, but your LOCAL version is newer."
             read -p "Do you want to update the master version on Hetzner? (y/N) " -n 1 -r
             echo
             if [[ $REPLY =~ ^[Yy]$ ]]; then
-                rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$0" "${ssh_user}@${ssh_host}:${remote_script_path}"
+                rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -q" "$SCRIPT_PATH" "${ssh_user}@${ssh_host}:${remote_script_path}"
                 echo " -> Success: Master script updated on Hetzner."
             else
                 echo " -> Skipped: User aborted update."
@@ -482,21 +650,27 @@ do_install() {
 
 do_backup() {
     garbage_collector
-	do_clean_stage
-	local custom_comment="${1:-}"
+    do_clean_stage
+    local custom_comment="${1:-}"
     sync_borg_version
     print_msg "Starting Full System Backup for $CONF_MACHINE_NAME (Using: ${BORG_REMOTE_PATH:-default})"
 
-    if [ "$CONF_DUMP_DB" = true ]; then
+    if [ "${CONF_DUMP_DB:-false}" = true ]; then
         if command -v mysqldump >/dev/null 2>&1 && mysqladmin ping >/dev/null 2>&1; then
             print_msg "Dumping databases for consistency"
             mkdir -p "$CONF_DB_DUMP_DIR"
             
-            if ! mysqldump --all-databases --single-transaction --quick --lock-tables=false > "$CONF_DB_DUMP_DIR/all-databases-$(date +%F).sql"; then
+            local dump_final="$CONF_DB_DUMP_DIR/all-databases-$(date +%F).sql"
+            local dump_tmp="${dump_final}.tmp.$$"
+
+            if mysqldump --all-databases --single-transaction --quick --lock-tables=false > "$dump_tmp"; then
+                mv -f "$dump_tmp" "$dump_final"
+                find "$CONF_DB_DUMP_DIR" -name "*.sql" -mtime +3 -delete
+            else
+                rm -f "$dump_tmp" 2>/dev/null || true
                 send_ntfy_warning "Database dump (mysqldump) failed before backup! The resulting archive will lack consistent database states."
             fi
 
-            find "$CONF_DB_DUMP_DIR" -name "*.sql" -mtime +3 -delete
         else
             print_msg "Database dump requested, but MySQL/MariaDB is not installed or not running. Skipping."
         fi
@@ -505,9 +679,13 @@ do_backup() {
     # Trigger memory protection before the heavy caching phase
     setup_temp_swap
 
+    local -a runtime_excludes=(
+        --exclude "fm:var/lib/docker/rootfs/overlayfs/*"
+        --exclude "fm:var/lib/docker/overlay2/*/merged/*"
+    )
     if [ -n "${BORG_TMP_SWAP:-}" ]; then
-        CONF_EXCLUDES+=(--exclude "$BORG_TMP_SWAP")
-    fi
+         runtime_excludes+=(--exclude "$BORG_TMP_SWAP")
+   fi
 
     local archive_name="${CONF_ARCHIVE_PREFIX}$(date '+%Y-%m-%d-%H%M')"
 
@@ -524,14 +702,37 @@ do_backup() {
     fi
 
     print_msg "Creating archive: $archive_name"
-    borg create "${borg_opts[@]}" ::"$archive_name" / "${CONF_EXCLUDES[@]}"
-
-    local backup_exit=$?
+    
+    # 1. Prepare temporary log file for stderr capture
+    local borg_err_log="/var/tmp/borg_backup_stderr_$(date +%s).log"
+    
+    # 2. Run borg, preserving stdout (FD 4) but capturing stderr to both screen and file synchronously
+    exec 4>&1
+    local backup_exit
+    {
+        borg create "${borg_opts[@]}" ::"$archive_name" / "${CONF_EXCLUDES[@]+"${CONF_EXCLUDES[@]}"}" "${runtime_excludes[@]}" 2>&1 1>&4 | tee "$borg_err_log" >&2
+        backup_exit=${PIPESTATUS[0]}
+    }
+    exec 4>&-
 
     if [ $backup_exit -eq 0 ] || [ $backup_exit -eq 1 ]; then
         if [ $backup_exit -eq 1 ]; then
-            send_ntfy_warning "Backup completed with warnings (Exit Code 1). File read errors or inconsistencies found."
+            # 3. Filter out expected harmless warnings about active logs/journals changing during read
+            #    If any warnings remain after the negative grep, it constitutes a real threat.
+            local real_warnings
+            real_warnings=$(grep -iE "(warning:|error:|permission denied|no such file|file changed while we read it|\[errno)" "$borg_err_log" | grep -vE "(/var/log/|/run/log/|/run/systemd/journal/).*file changed while we read it" || true)
+
+            if [ -n "$real_warnings" ]; then
+                send_ntfy_warning "Backup completed with warnings (Exit Code 1). File read errors or inconsistencies found."
+                echo -e "\n[WARNING DETAILS (Unignored)]" >&2
+                echo "$real_warnings" >&2
+            else
+                print_msg "Backup completed with Exit Code 1, but ONLY due to expected log/journal changes. Treating as successful."
+            fi
         fi
+        
+        rm -f "$borg_err_log" 2>/dev/null
+
         print_msg "Backup successful. Pruning old backups."
         borg prune \
             --list \
@@ -556,10 +757,10 @@ do_backup() {
         fi
         
     else
+        rm -f "$borg_err_log" 2>/dev/null
         die "Backup failed with exit code $backup_exit"
     fi
 }
-
 
 do_check() {
     sync_borg_version
@@ -643,8 +844,14 @@ select_repository() {
     
     local repo_target="${CONF_REPO#*://}"
     repo_target="${repo_target%%/*}"
-    local borg_port="${repo_target##*:}"
-    local auth_host="${repo_target%:*}"
+    local borg_port auth_host
+    if [[ "$repo_target" == *":"* ]]; then
+        borg_port="${repo_target##*:}"
+        auth_host="${repo_target%:*}"
+    else
+        borg_port="22"
+        auth_host="$repo_target"
+    fi
     
     local ssh_user
     local ssh_host
@@ -748,7 +955,7 @@ do_restore_file() {
 
     local archive="${2:-}"
     if [ -z "$archive" ]; then
-        archive=$(select_archive)
+        archive=$(select_archive) || exit 1
     fi
 
     local target_path="${3:-}"
@@ -759,6 +966,7 @@ do_restore_file() {
     # Normalize path (remove trailing slash, strip leading slash for borg)
     target_path="${target_path%/}"
     local clean_target="${target_path#/}"
+    [ -z "$clean_target" ] && die "Cannot restore root '/' with restore-file. Specify a file/directory or use restore-live."
     local target_basename=$(basename "$target_path")
     local target_dirname=$(dirname "$clean_target")
     
@@ -849,7 +1057,9 @@ do_restore_file() {
             die "Restore aborted by user."
         elif [[ "$collision_choice" =~ ^[Rr]$ ]]; then
             read -p "Enter new name for the restored item (e.g., ${target_basename}_restored): " new_name >&2
-            if [ -n "$new_name" ]; then
+            if [ -z "$new_name" ] || [[ "$new_name" == *"/"* ]] || [ "$new_name" = "." ] || [ "$new_name" = ".." ]; then
+                echo "Invalid name (must not be empty, '.', '..', or contain '/')." >&2
+            else
                 use_staging=true
                 dest_rel_path="$(dirname "$dest_rel_path")/$new_name"
                 dest_rel_path="${dest_rel_path#./}" # Clean if dirname was .
@@ -858,8 +1068,6 @@ do_restore_file() {
                 if [ "$restore_dir" = "/" ]; then
                     final_path="/$dest_rel_path"
                 fi
-            else
-                echo "Name cannot be empty." >&2
             fi
         else
             echo "Invalid choice." >&2
@@ -876,7 +1084,10 @@ do_restore_file() {
         cd "$staging_dir" || die "Cannot cd to $staging_dir"
         
         print_msg "Restoring $target_path (via staging) to $final_path"
-        borg extract "${borg_opts[@]}" ::"$archive" "$clean_target" || die "File extraction failed! Aborting."
+        if ! borg extract "${borg_opts[@]}" ::"$archive" "$clean_target"; then
+            cd "$current_invocation_dir" || true; rm -rf "$staging_dir"
+            die "File extraction failed! Aborting."
+        fi
         
         # Locate the item inside the staging area based on the structure chosen
         local extracted_item="$staging_dir/$clean_target"
@@ -884,8 +1095,16 @@ do_restore_file() {
             extracted_item="$staging_dir/$target_basename"
         fi
         
+        if [ ! -e "$extracted_item" ] && [ ! -L "$extracted_item" ]; then
+            cd "$current_invocation_dir" || true; rm -rf "$staging_dir"
+            die "Path '$target_path' was not found in archive '$archive'."
+        fi
+
         mkdir -p "$(dirname "$final_path")"
-        mv "$extracted_item" "$final_path" || die "Failed to move restored item to final path."
+        if ! mv "$extracted_item" "$final_path"; then
+            cd "$current_invocation_dir" || true; rm -rf "$staging_dir"
+            die "Failed to move restored item to final path."
+        fi
         
         cd "$current_invocation_dir"
         rm -rf "$staging_dir"
@@ -898,571 +1117,1936 @@ do_restore_file() {
         borg extract "${borg_opts[@]}" ::"$archive" "$clean_target" || die "File extraction failed! Aborting."
         
         cd "$current_invocation_dir"
+
+        if [ ! -e "$final_path" ] && [ ! -L "$final_path" ]; then
+            die "Path '$target_path' was not found in archive '$archive' (nothing restored)."
+        fi
     fi
 
     print_msg "Restore Complete. \n  => Available at: $final_path"
 }
 
-do_restore_live() {
-    garbage_collector
-    
-    setup_ssh_connection
-    sync_borg_version
-    
-    select_repository
+# ==============================================================================
+# KAMIKAZE RESTORE: EXCLUSION & CROSS-DISTRO SELF-HEALING HELPERS
+# ==============================================================================
+build_restore_exclusions() {
+    local stage_dir="$1"
+    local rsync_filter_file="$2"
 
-    local archive="${2:-}"
-    if [ -z "$archive" ]; then
-        archive=$(select_archive)
+    BORG_EXTRACT_EXCLUDES=()
+    LIVE_EXCLUDED_PATHS=()
+    LIVE_EXCLUDED_GLOBS=()
+
+    local -a raw_patterns=()
+    local -a rsync_exclude_rules=()
+    local -a rsync_protect_ancestors=()
+    local -A seen_ancestors=()
+
+    _add_ancestors() {
+        local p="$1"
+        while [[ "$p" == */ && "$p" != "/" ]]; do p="${p%/}"; done
+        local parent
+        parent="$(dirname "$p")"
+        while [[ -n "$parent" && "$parent" != "/" && "$parent" != "." ]]; do
+            if [[ -z "${seen_ancestors[$parent]:-}" ]]; then
+                seen_ancestors["$parent"]=1
+                rsync_protect_ancestors+=("P ${parent}/")
+            fi
+            parent="$(dirname "$parent")"
+        done
+    }
+
+    # 1. Parse CONF_EXCLUDES (--exclude PATH, --exclude=PATH, -e, --exclude-from)
+    local i=0
+    local count=0
+    if [ -n "${CONF_EXCLUDES+x}" ]; then
+        count="${#CONF_EXCLUDES[@]}"
     fi
 
-    # Strip hidden carriage returns/whitespaces
-    archive=$(echo -n "$archive" | tr -d '\r' | xargs)
+    while [ "$i" -lt "$count" ]; do
+        local arg="${CONF_EXCLUDES[$i]}"
+        case "$arg" in
+            --exclude|-e)
+                i=$((i + 1))
+                [ "$i" -lt "$count" ] && raw_patterns+=("${CONF_EXCLUDES[$i]}")
+                ;;
+            --exclude=*)
+                raw_patterns+=("${arg#--exclude=}")
+                ;;
+            -e=*)
+                raw_patterns+=("${arg#-e=}")
+                ;;
+            --exclude-from|--exclude-from=*)
+                local ex_file=""
+                if [ "$arg" = "--exclude-from" ]; then
+                    i=$((i + 1))
+                    [ "$i" -lt "$count" ] && ex_file="${CONF_EXCLUDES[$i]}"
+                else
+                    ex_file="${arg#--exclude-from=}"
+                fi
+                if [ -n "$ex_file" ] && [ -f "$ex_file" ]; then
+                    while IFS= read -r line || [ -n "$line" ]; do
+                        line="${line#"${line%%[![:space:]]*}"}"
+                        line="${line%"${line##*[![:space:]]}"}"
+                        [[ -z "$line" || "$line" == \#* ]] && continue
+                        raw_patterns+=("$line")
+                    done < "$ex_file"
+                else
+                    die "Exclude file not found: '$ex_file'. Aborting to protect excluded paths."
+                fi
+                ;;
+            --exclude-if-present|--exclude-if-present=*)
+                die "Unsupported Borg option '$arg' in CONF_EXCLUDES: rsync cannot evaluate tag-based excludes. List explicit directory paths instead."
+                ;;
+            --exclude-caches|--keep-exclude-tags|--one-file-system|-x)
+                # Borg-only flags: do not pass raw to rsync
+                ;;
+            -*)
+                die "Unrecognized option '$arg' in CONF_EXCLUDES. Aborting live restore rather than risking an incomplete rsync exclusion list."
+                ;;
+            *)
+                raw_patterns+=("$arg")
+                ;;
+        esac
+        i=$((i + 1))
+    done
 
+    # 2. Always exclude $stage_dir itself from both borg extract and rsync
+    local clean_stage="${stage_dir%/}"
+    local rel_stage="${clean_stage#/}"
+    BORG_EXTRACT_EXCLUDES+=(--exclude "pp:${rel_stage}")
+    rsync_exclude_rules+=("- ${clean_stage}" "- ${clean_stage}/***")
+    LIVE_EXCLUDED_PATHS+=("${clean_stage}")
+    _add_ancestors "${clean_stage}"
+
+    # 3. Hard-protect live OS runtime virtual filesystems
+    local sys_path
+    for sys_path in "/dev" "/proc" "/sys" "/run"; do
+        rsync_exclude_rules+=("- ${sys_path}" "- ${sys_path}/***")
+        LIVE_EXCLUDED_PATHS+=("${sys_path}")
+        _add_ancestors "${sys_path}"
+    done
+
+    # 3.1 Never stage or rsync volatile mounted Docker/containerd overlayfs merged views
+    BORG_EXTRACT_EXCLUDES+=(
+        --exclude "fm:var/lib/docker/rootfs/overlayfs/*"
+        --exclude "fm:var/lib/docker/overlay2/*/merged/*"
+    )
+    rsync_exclude_rules+=(
+        "- /var/lib/docker/rootfs/overlayfs/*"
+        "- /var/lib/docker/rootfs/overlayfs/**"
+        "- /var/lib/docker/overlay2/*/merged/*"
+        "- /var/lib/docker/overlay2/*/merged/**"
+    )
+    _add_ancestors "/var/lib/docker/rootfs/overlayfs/dummy"
+
+    if [ -n "${BORG_TMP_SWAP:-}" ]; then
+        local rel_swap="${BORG_TMP_SWAP#/}"
+        BORG_EXTRACT_EXCLUDES+=(--exclude "pf:${rel_swap}")
+        rsync_exclude_rules+=("- ${BORG_TMP_SWAP}")
+        LIVE_EXCLUDED_PATHS+=("${BORG_TMP_SWAP}")
+        _add_ancestors "${BORG_TMP_SWAP}"
+    fi
+
+    # 3.5 Protect any extra runtime paths added during restore (e.g. dedicated /boot or host GRUB modules)
+    local extra_p
+    for extra_p in "${EXTRA_LIVE_PROTECT_PATHS[@]+"${EXTRA_LIVE_PROTECT_PATHS[@]}"}"; do
+        extra_p="${extra_p%/}"
+        [ -z "$extra_p" ] && continue
+        rsync_exclude_rules+=("- ${extra_p}" "- ${extra_p}/***")
+        LIVE_EXCLUDED_PATHS+=("${extra_p}")
+        _add_ancestors "${extra_p}"
+    done
+
+    # 4. Translate every CONF_EXCLUDES entry
+    local pat style body
+    for pat in "${raw_patterns[@]+"${raw_patterns[@]}"}"; do
+        style="fm"
+        body="$pat"
+
+        if [[ "$pat" =~ ^(pp|fm|sh|pf|re):(.*)$ ]]; then
+            style="${BASH_REMATCH[1]}"
+            body="${BASH_REMATCH[2]}"
+        fi
+
+        if [ "$style" = "re" ]; then
+            die "Regex exclude '$pat' cannot be safely translated to rsync. Replace with path/glob patterns in CONF_EXCLUDES."
+        fi
+
+        local rel_body="${body#/}"
+        [ -z "$rel_body" ] && continue
+
+        # Case A: Directory-contents wildcard (/path/*, /path/**, /path/***)
+        if [[ "$rel_body" == *"/*" || "$rel_body" == *"/**" || "$rel_body" == *"/***" ]]; then
+            local base_rel="$rel_body"
+            base_rel="${base_rel%/\*\*\*}"
+            base_rel="${base_rel%/\*\*}"
+            base_rel="${base_rel%/\*}"
+            while [[ "$base_rel" == */ ]]; do base_rel="${base_rel%/}"; done
+            local abs_base="/${base_rel}"
+
+            if [[ "$abs_base" != *[\*\?\[]* ]]; then
+                LIVE_EXCLUDED_PATHS+=("$abs_base")
+                _add_ancestors "$abs_base"
+                if [ -e "$abs_base" ]; then
+                    # Exists on live disk: leave dir and everything nested untouched
+                    BORG_EXTRACT_EXCLUDES+=(--exclude "pp:${base_rel}")
+                    rsync_exclude_rules+=("- ${abs_base}" "- ${abs_base}/***")
+                else
+                    # Fresh minimal OS: allow empty mountpoint creation if archived, skip/protect all contents
+                    BORG_EXTRACT_EXCLUDES+=(--exclude "fm:${base_rel}/*")
+                    rsync_exclude_rules+=("- ${abs_base}/*" "- ${abs_base}/**")
+                    if [[ -z "${seen_ancestors[$abs_base]:-}" ]]; then
+                        seen_ancestors["$abs_base"]=1
+                        rsync_protect_ancestors+=("P ${abs_base}/")
+                    fi
+                fi
+                continue
+            fi
+        fi
+
+        # Case B: Concrete path without wildcards (/var/bigdata, /var/bigdata/, /etc/local.conf)
+        if [[ "$rel_body" != *[\*\?\[]* ]]; then
+            local had_trailing_slash=false
+            [[ "$rel_body" == */ ]] && had_trailing_slash=true
+            local clean_rel="$rel_body"
+            while [[ "$clean_rel" == */ ]]; do clean_rel="${clean_rel%/}"; done
+            local abs_path="/${clean_rel}"
+
+            LIVE_EXCLUDED_PATHS+=("$abs_path")
+            _add_ancestors "$abs_path"
+
+            if [ "$had_trailing_slash" = true ] && [ ! -e "$abs_path" ]; then
+                BORG_EXTRACT_EXCLUDES+=(--exclude "fm:${clean_rel}/*")
+                rsync_exclude_rules+=("- ${abs_path}/*" "- ${abs_path}/**")
+                if [[ -z "${seen_ancestors[$abs_path]:-}" ]]; then
+                    seen_ancestors["$abs_path"]=1
+                    rsync_protect_ancestors+=("P ${abs_path}/")
+                fi
+            else
+                BORG_EXTRACT_EXCLUDES+=(--exclude "pp:${clean_rel}")
+                rsync_exclude_rules+=("- ${abs_path}" "- ${abs_path}/***")
+            fi
+            continue
+        fi
+
+        # Case C: Glob pattern (e.g. *.tmp, */cache, /var/www/*/media)
+        local clean_glob_rel="${rel_body%/}"
+        BORG_EXTRACT_EXCLUDES+=(--exclude "${style}:${clean_glob_rel}")
+        if [[ "$clean_glob_rel" != *"*" ]]; then
+            if [ "$style" = "sh" ]; then
+                BORG_EXTRACT_EXCLUDES+=(--exclude "${style}:${clean_glob_rel}/**")
+            else
+                BORG_EXTRACT_EXCLUDES+=(--exclude "${style}:${clean_glob_rel}/*")
+            fi
+        fi
+
+        local rsync_pat
+        if [[ "$body" == /* ]]; then
+            rsync_pat="$body"
+        elif [[ "$rel_body" == \** ]]; then
+            rsync_pat="${rel_body/#\*\//**/}"
+        else
+            rsync_pat="/${rel_body}"
+        fi
+
+        if [[ "$rsync_pat" == /* ]]; then
+            local literal_prefix="${rsync_pat%%[\*\?\[]*}"
+            literal_prefix="${literal_prefix%/*}"
+            if [[ -n "$literal_prefix" && "$literal_prefix" != "/" ]]; then
+                _add_ancestors "${literal_prefix}/dummy"
+            fi
+        fi
+
+        rsync_exclude_rules+=("- ${rsync_pat}")
+        if [[ "$rsync_pat" == */ ]]; then
+            rsync_exclude_rules+=("- ${rsync_pat}***")
+        elif [[ "$rsync_pat" == *"/*" ]]; then
+            rsync_exclude_rules+=("- ${rsync_pat}*")
+        elif [[ "$rsync_pat" != *"*" ]]; then
+            rsync_exclude_rules+=("- ${rsync_pat}/***")
+        fi
+
+        # Also track concrete-anchored globs so pre-rsync chattr/umount skip them
+        if [[ "$rsync_pat" == /* ]]; then
+            local clean_live_glob="${rsync_pat%/}"
+            LIVE_EXCLUDED_GLOBS+=("$clean_live_glob")
+        fi
+    done
+
+    # 4.5 Protect /tmp contents (tmpfs on Ubuntu 26.04+) if /tmp itself wasn't already excluded
+    if ! is_live_path_excluded "/tmp"; then
+        rsync_exclude_rules+=("- /tmp/*" "- /tmp/**")
+        if [[ -z "${seen_ancestors[/tmp]:-}" ]]; then
+            seen_ancestors["/tmp"]=1
+            rsync_protect_ancestors+=("P /tmp/")
+        fi
+    fi
+
+    # 5. Write filter file: hide+protect rules FIRST, ancestor protect rules SECOND
+    {
+        echo "# Auto-generated by restore-live (hide + protect)"
+        if [ "${#rsync_exclude_rules[@]}" -gt 0 ]; then
+            printf '%s\n' "${rsync_exclude_rules[@]}" | awk '!seen[$0]++'
+        fi
+        echo "# Ancestor directory deletion protection"
+        if [ "${#rsync_protect_ancestors[@]}" -gt 0 ]; then
+            printf '%s\n' "${rsync_protect_ancestors[@]}" | awk '!seen[$0]++'
+        fi
+    } > "$rsync_filter_file"
+}
+
+is_live_path_excluded() {
+    local check_path="${1%/}"
+    [ -z "$check_path" ] && check_path="/"
+    local ex
+    for ex in "${LIVE_EXCLUDED_PATHS[@]+"${LIVE_EXCLUDED_PATHS[@]}"}"; do
+        ex="${ex%/}"
+        if [[ "$check_path" == "$ex" || "$check_path" == "$ex/"* ]]; then
+            return 0
+        fi
+    done
+    local g
+    for g in "${LIVE_EXCLUDED_GLOBS[@]+"${LIVE_EXCLUDED_GLOBS[@]}"}"; do
+        # shellcheck disable=SC2053
+        if [[ "$check_path" == $g || "$check_path" == $g/* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_physical_boot_disks() {
+    # Resolves underlying physical block disks across partitions, NVMe, LVM, LUKS, and mdadm RAID
+    local mnt src
+    local -a disks=()
+    for mnt in /boot /; do
+        src=$(findmnt -n -t noautofs -o SOURCE "$mnt" 2>/dev/null | sed 's/\[.*\]//' | head -n1 || true)
+        [ -z "$src" ] && continue
+        [ -b "$src" ] || continue
+        while IFS= read -r dev; do
+            [ -n "$dev" ] && disks+=("$dev")
+        done < <(lsblk -p -s -n -r -o NAME,TYPE "$src" 2>/dev/null | awk '$2 == "disk" {print $1}')
+    done
+    if [ "${#disks[@]}" -eq 0 ]; then
+        local root_part
+        root_part=$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*\]//' | head -n1 || true)
+        if [ -n "$root_part" ]; then
+            local guessed
+            guessed=$(echo "$root_part" | sed -E 's/p?[0-9]+$//')
+            [ -b "$guessed" ] && disks+=("$guessed")
+        fi
+    fi
+    printf '%s\n' "${disks[@]+"${disks[@]}"}" | awk 'NF && !seen[$0]++'
+}
+
+verify_stage_architecture() {
+    local stage_dir="$1"
+    local host_arch
+    host_arch=$(uname -m)
+    local probe_bin=""
+    local cand
+    for cand in "$stage_dir/bin/sh" "$stage_dir/usr/bin/sh" "$stage_dir/bin/bash" "$stage_dir/usr/bin/bash"; do
+        if [ -e "$cand" ]; then
+            probe_bin=$(readlink -f "$cand" 2>/dev/null || echo "$cand")
+            break
+        fi
+    done
+    [ -z "$probe_bin" ] && die "Staged archive does not contain a valid /bin/sh or /bin/bash. Aborting."
+
+    if command -v file >/dev/null 2>&1; then
+        local elf_info
+        elf_info=$(LC_ALL=C file -bL "$probe_bin" 2>/dev/null || true)
+        case "$host_arch" in
+            x86_64)
+                echo "$elf_info" | grep -qiE "x86-64|x86_64|AMD64" || die "Architecture mismatch! Host is x86_64, archive binary is: $elf_info"
+                ;;
+            aarch64|arm64)
+                echo "$elf_info" | grep -qiE "aarch64|ARM aarch64" || die "Architecture mismatch! Host is aarch64, archive binary is: $elf_info"
+                ;;
+        esac
+    fi
+}
+
+reconcile_usrmerge() {
+    local stage_dir="$1"
+    NEED_TWO_PHASE_USR_SYNC=false
+
+    local d
+    for d in bin sbin lib lib32 lib64 libx32; do
+        [ ! -e "/$d" ] && [ ! -L "/$d" ] && continue
+        [ ! -e "$stage_dir/$d" ] && [ ! -L "$stage_dir/$d" ] && continue
+
+        if [ -L "/$d" ] && [ -d "$stage_dir/$d" ] && [ ! -L "$stage_dir/$d" ]; then
+            # Live host is usrmerged (e.g. Ubuntu 24.04/26.04), staged archive is non-usrmerged (e.g. Debian 11 / Ubuntu 20.04)
+            print_msg "[Self-Heal] Reconciling usrmerge: folding staged /$d into /usr/$d..."
+            mkdir -p "$stage_dir/usr/$d"
+            rsync -aAXH --ignore-existing "$stage_dir/$d/" "$stage_dir/usr/$d/"
+            rm -rf "${stage_dir:?}/$d"
+            ln -s "usr/$d" "$stage_dir/$d"
+        elif [ -d "/$d" ] && [ ! -L "/$d" ] && [ -L "$stage_dir/$d" ]; then
+            # Live host is non-usrmerged, staged archive is usrmerged -> pre-sync /usr first before replacing /$d with symlink
+            NEED_TWO_PHASE_USR_SYNC=true
+        fi
+    done
+
+    if [ "$NEED_TWO_PHASE_USR_SYNC" = true ]; then
+        print_msg "[Self-Heal] Non-usrmerged host -> usrmerged archive detected. Enabling two-phase /usr pre-sync."
+    fi
+}
+
+check_ext4_grub_compat() {
+    local stage_dir="$1"
+    USE_HOST_GRUB_INSTALL=false
+
+    local needs_new_grub=false
+    local mnt src fstype feats
+    for mnt in / /boot; do
+        fstype=$(findmnt -n -o FSTYPE "$mnt" 2>/dev/null | head -n1 || true)
+        [ "$fstype" != "ext4" ] && continue
+        src=$(findmnt -n -o SOURCE "$mnt" 2>/dev/null | sed 's/\[.*\]//' | head -n1 || true)
+        [ -b "$src" ] || continue
+        if command -v tune2fs >/dev/null 2>&1; then
+            feats=$(LC_ALL=C tune2fs -l "$src" 2>/dev/null | awk -F: '/Filesystem features/ {print $2}' || true)
+            if echo "$feats" | grep -qE '\b(metadata_csum_seed|orphan_file|large_dir|ea_inode)\b'; then
+                needs_new_grub=true
+            fi
+        fi
+    done
+
+    [ "$needs_new_grub" = false ] && return 0
+
+    local staged_grub_ver host_grub_ver
+    staged_grub_ver=$(chroot "$stage_dir" /bin/sh -c '
+        if command -v grub-install >/dev/null 2>&1; then grub-install --version
+        elif command -v grub2-install >/dev/null 2>&1; then grub2-install --version
+        fi
+    ' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
+
+    host_grub_ver=$(
+        if command -v grub-install >/dev/null 2>&1; then grub-install --version
+        elif command -v grub2-install >/dev/null 2>&1; then grub2-install --version
+        fi 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true
+    )
+
+    _ver_lt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]; }
+
+    if [ -n "$staged_grub_ver" ] && _ver_lt "$staged_grub_ver" "2.12"; then
+        print_msg "[Self-Heal] Live ext4 uses modern features (metadata_csum_seed/orphan_file) unsupported by staged GRUB ${staged_grub_ver}."
+        if [ -n "$host_grub_ver" ] && ! _ver_lt "$host_grub_ver" "2.12"; then
+            print_msg " -> Host GRUB ${host_grub_ver} detected. Will install bootloader using host GRUB before rsync and protect its modules."
+            USE_HOST_GRUB_INSTALL=true
+        else
+            print_msg "[WARNING] Host GRUB (${host_grub_ver:-none}) is also < 2.12. System may fail to boot unless GRUB 2.12+ is available."
+        fi
+    fi
+}
+
+inject_host_kernel_and_firmware() {
+    local stage_dir="$1"
+    local mode="$2" # missing | fallback | always | never
+    local live_kver
+    live_kver=$(uname -r)
+
+    # 1. Always top up missing firmware blobs (non-clobbering) so older kernels/NICs/NVMe on newer hardware work
+    if [ -d /lib/firmware ] && [ -d "$stage_dir/lib/firmware" ]; then
+        print_msg "[Self-Heal] Syncing any missing host firmware blobs into staging area (non-clobbering)..."
+        rsync -a --ignore-existing /lib/firmware/ "$stage_dir/lib/firmware/" 2>/dev/null || true
+    fi
+
+    [ "$mode" = "never" ] && return 0
+
+    local has_staged_kernel=false
+    if ls "$stage_dir"/boot/vmlinuz-* >/dev/null 2>&1; then
+        has_staged_kernel=true
+    fi
+
+    local should_inject=false
+    if [ "$has_staged_kernel" = false ]; then
+        print_msg "[Self-Heal] No kernel found in restored archive. Injecting live host kernel ($live_kver)..."
+        should_inject=true
+    elif [ "$mode" = "always" ] || [ "$mode" = "fallback" ]; then
+        if [ ! -e "$stage_dir/boot/vmlinuz-$live_kver" ] && [ -f "/boot/vmlinuz-$live_kver" ] && [ -d "/lib/modules/$live_kver" ]; then
+            print_msg "[Self-Heal] Injecting live host kernel ($live_kver) into staging area (mode: $mode)..."
+            should_inject=true
+        fi
+    fi
+
+    if [ "$should_inject" = true ] && [ -f "/boot/vmlinuz-$live_kver" ] && [ -d "/lib/modules/$live_kver" ]; then
+        mkdir -p "$stage_dir/boot" "$stage_dir/lib/modules"
+        cp -a "/boot/vmlinuz-$live_kver" "$stage_dir/boot/"
+        [ -f "/boot/config-$live_kver" ] && cp -a "/boot/config-$live_kver" "$stage_dir/boot/"
+        [ -f "/boot/System.map-$live_kver" ] && cp -a "/boot/System.map-$live_kver" "$stage_dir/boot/"
+        cp -a "/lib/modules/$live_kver" "$stage_dir/lib/modules/"
+    fi
+}
+
+heal_fstab_and_storage() {
+    local stage_dir="$1"
+    local fstab="$stage_dir/etc/fstab"
+    [ ! -f "$fstab" ] && return 0
+
+    print_msg "[Self-Heal] Aligning /etc/fstab (UUIDs, filesystems, options) and storage metadata..."
+
+    local live_root_uuid live_root_fs live_root_opts
+    local live_boot_uuid live_boot_fs live_boot_opts
+    local live_efi_uuid live_efi_fs
+    local live_swap_uuid
+
+    live_root_uuid=$(findmnt -n -t noautofs -o UUID / 2>/dev/null | head -n1 || true)
+    live_root_fs=$(findmnt -n -t noautofs -o FSTYPE / 2>/dev/null | head -n1 || true)
+    live_root_opts=$(findmnt -n -t noautofs -o OPTIONS / 2>/dev/null | head -n1 || true)
+
+     live_boot_uuid=$(findmnt -n -t noautofs -o UUID /boot 2>/dev/null | head -n1 || true)
+    live_boot_fs=$(findmnt -n -t noautofs -o FSTYPE /boot 2>/dev/null | head -n1 || true)
+    live_boot_opts=$(findmnt -n -t noautofs -o OPTIONS /boot 2>/dev/null | head -n1 || true)
+
+    live_efi_uuid=$(findmnt -n -t noautofs -o UUID /boot/efi 2>/dev/null | head -n1 || true)
+    live_efi_fs=$(findmnt -n -t noautofs -o FSTYPE /boot/efi 2>/dev/null | head -n1 || true)
+    live_swap_uuid=$(blkid -t TYPE=swap -s UUID -o value 2>/dev/null | head -n1 || true)
+
+    _patch_fstab_mount() {
+        local mp="$1" uuid="$2" fs="$3" live_opts="$4"
+        local subvol=""
+        if [ "$fs" = "btrfs" ]; then
+            subvol=$(echo "$live_opts" | grep -oE 'subvol=[^,]+' | head -n1 || true)
+        fi
+
+        if [ -n "$uuid" ]; then
+            if awk -v mp="$mp" '(!/^[[:space:]]*#/ && NF>=4 && $2 == mp) { found=1 } END { exit !found }' "$fstab"; then
+                awk -v mp="$mp" -v uuid="UUID=$uuid" -v fs="$fs" -v subvol="$subvol" '
+                    (!/^[[:space:]]*#/ && NF>=4 && $2 == mp) {
+                        $1 = uuid
+                        if (fs != "") {
+                            if ($3 != fs) {
+                                $3 = fs
+                                if (fs == "xfs" || fs == "btrfs") {
+                                    gsub(/,errors=remount-ro|errors=remount-ro,/, "", $4)
+                                    if ($4 == "errors=remount-ro" || $4 == "") $4 = "defaults"
+                                } else if (fs == "vfat") {
+                                    $4 = "umask=0077"
+                                }
+                            }
+                            if (subvol != "" && $4 !~ /subvol=/) {
+                                $4 = $4 "," subvol
+                            }
+                        }
+                    } 1
+                ' "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
+            else
+                # Live host has a separate mountpoint (e.g. /boot or /boot/efi) missing from archive fstab
+                local opts="defaults"
+                [ "$fs" = "vfat" ] && opts="umask=0077"
+                [ -n "$subvol" ] && opts="${opts},${subvol}"
+                echo "UUID=${uuid} ${mp} ${fs:-auto} ${opts} 0 2" >> "$fstab"
+            fi
+        else
+            # Live host does NOT have this separate mountpoint; disable stale archive entry
+            if [ "$mp" != "/" ]; then
+                awk -v mp="$mp" '(!/^[[:space:]]*#/ && NF>=4 && $2 == mp) { print "# DISABLED (not separate on live host): " $0; next } 1' \
+                    "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
+            fi
+        fi
+    }
+
+    _patch_fstab_mount "/" "$live_root_uuid" "$live_root_fs" "$live_root_opts"
+    _patch_fstab_mount "/boot" "$live_boot_uuid" "$live_boot_fs" "$live_boot_opts"
+    _patch_fstab_mount "/boot/efi" "$live_efi_uuid" "$live_efi_fs" ""
+
+    # Swap partitions
+    if [ -n "$live_swap_uuid" ]; then
+        awk -v uuid="UUID=$live_swap_uuid" '(!/^[[:space:]]*#/ && $3 == "swap" && $1 !~ /^\//) { $1=uuid } 1' \
+            "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
+    else
+        awk '(!/^[[:space:]]*#/ && $3 == "swap" && $1 !~ /^\//) { print "# DISABLED (No live swap part found): " $0; next } 1' \
+            "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
+    fi
+
+    # Reconcile swap file: prefer existing live swap file; never waste stage space if excluded from rsync
+    local swap_file
+    swap_file=$(awk '(!/^[[:space:]]*#/ && $3 == "swap" && $1 ~ /^\//) {print $1}' "$fstab" | head -n1 || true)
+    if [ -z "$swap_file" ] && [ -z "$live_swap_uuid" ]; then
+        local live_swap_file=""
+        if command -v swapon >/dev/null 2>&1; then
+            live_swap_file=$(swapon --show=NAME --noheadings 2>/dev/null | awk '$1 ~ /^\// {print $1; exit}' || true)
+            [ -n "$live_swap_file" ] && [ ! -f "$live_swap_file" ] && live_swap_file=""
+        fi
+        if [ -z "$live_swap_file" ]; then
+            local cand_swap
+            for cand_swap in /swapfile /swap.img /swap_file; do
+                if [ -f "$cand_swap" ]; then
+                    live_swap_file="$cand_swap"
+                    break
+                fi
+            done
+        fi
+        swap_file="${live_swap_file:-/swapfile}"
+        echo "$swap_file none swap sw 0 0" >> "$fstab"
+    fi
+    if [ -n "$swap_file" ]; then
+        if is_live_path_excluded "$swap_file"; then
+            if [ -f "$swap_file" ]; then
+                print_msg " -> Existing excluded swap file ($swap_file) preserved on live disk."
+            else
+                print_msg " -> Swap file ($swap_file) is excluded from rsync; deferring 1GB creation directly onto live / post-swap."
+                NEED_LIVE_SWAPFILE="$swap_file"
+            fi
+        elif [ ! -f "$stage_dir$swap_file" ]; then
+            print_msg " -> Provisioning permanent 1GB swap file ($swap_file)..."
+            : > "$stage_dir$swap_file"
+            chattr +C "$stage_dir$swap_file" 2>/dev/null || true
+            dd if=/dev/zero of="$stage_dir$swap_file" bs=1M count=1024 status=none
+            chmod 600 "$stage_dir$swap_file"
+            mkswap "$stage_dir$swap_file" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Add nofail to non-critical auxiliary mounts to prevent emergency-mode boot hangs
+    awk '(!/^[[:space:]]*#/ && NF>=4 && $2 != "/" && $2 !~ /^\/boot/ && $3 != "swap" && $3 != "tmpfs" && $3 != "proc" && $3 != "sysfs") {
+        if ($4 !~ /nofail/) $4 = $4 ",nofail"
+    } 1' "$fstab" > "${fstab}.tmp" && mv "${fstab}.tmp" "$fstab"
+
+    # Heal stale resume UUID (prevents 30-90s initramfs boot hang across hardware)
+    if [ -d "$stage_dir/etc/initramfs-tools/conf.d" ]; then
+        if [ -n "$live_swap_uuid" ]; then
+            echo "RESUME=UUID=$live_swap_uuid" > "$stage_dir/etc/initramfs-tools/conf.d/resume"
+        else
+            echo "RESUME=none" > "$stage_dir/etc/initramfs-tools/conf.d/resume"
+        fi
+    fi
+    if [ -d "$stage_dir/etc/dracut.conf.d" ]; then
+        if [ -z "$live_swap_uuid" ]; then
+            echo 'omit_dracutmodules+=" resume "' > "$stage_dir/etc/dracut.conf.d/99-kamikaze-noresume.conf"
+        else
+            rm -f "$stage_dir/etc/dracut.conf.d/99-kamikaze-noresume.conf"
+        fi
+    fi
+
+    # Heal mdadm RAID configuration (prevents dropping to initramfs shell on different RAID UUIDs)
+    local mdadm_conf=""
+    if [ -f "$stage_dir/etc/mdadm/mdadm.conf" ]; then mdadm_conf="$stage_dir/etc/mdadm/mdadm.conf"
+    elif [ -f "$stage_dir/etc/mdadm.conf" ]; then mdadm_conf="$stage_dir/etc/mdadm.conf"
+    fi
+    if [ -n "$mdadm_conf" ]; then
+        sed -i '/^[[:space:]]*ARRAY[[:space:]]/d' "$mdadm_conf"
+        if command -v mdadm >/dev/null 2>&1 && grep -q '^md[0-9]' /proc/mdstat 2>/dev/null; then
+            mdadm --detail --scan >> "$mdadm_conf" 2>/dev/null || true
+        fi
+    elif command -v mdadm >/dev/null 2>&1 && grep -q '^md[0-9]' /proc/mdstat 2>/dev/null; then
+        mkdir -p "$stage_dir/etc/mdadm"
+        mdadm --detail --scan > "$stage_dir/etc/mdadm/mdadm.conf" 2>/dev/null || true
+    fi
+
+    # Preserve live LUKS /etc/crypttab if live root sits on dm-crypt
+    if [ -f /etc/crypttab ] && grep -vqE '^[[:space:]]*(#|$)' /etc/crypttab 2>/dev/null; then
+        if lsblk -s -n -o TYPE "$(findmnt -n -o SOURCE / | sed 's/\[.*\]//')" 2>/dev/null | grep -q '^crypt$'; then
+            print_msg " -> Preserving live /etc/crypttab for encrypted root volume."
+            cp -a /etc/crypttab "$stage_dir/etc/crypttab"
+        fi
+    fi
+}
+
+heal_network_config() {
+    local stage_dir="$1"
+    local live_iface="$2"
+    local live_ip_cidr="$3"
+    local live_ip="$4"
+    local live_gw="$5"
+    local live_dns="$6"
+    local live_mac1="$7"
+    local live_iface_sec="$8"
+    local live_mac2="$9"
+    local skip_ip_remap="${10}"
+
+    if [ "$skip_ip_remap" = true ]; then
+           print_msg "[Self-Heal] Same-server restore (--skip-ip-remap): leaving restored network config, service configs, and SQL dumps untouched."
+        return 0
+    fi
+
+    print_msg "[Self-Heal] Reconciling network configuration for interface '${live_iface:-unknown}' (${live_ip_cidr:-unknown})..."
+
+    # 1. Detect OLD_IP BEFORE any network files are modified
+    local old_ip=""
+    if [ -d "$stage_dir/etc/netplan" ]; then
+        old_ip=$(grep -h -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}\b' "$stage_dir/etc/netplan/"*.yaml "$stage_dir/etc/netplan/"*.yml 2>/dev/null \
+            | grep -vE '^(0\.0\.0\.0|127\.|169\.254\.)' | head -n1 | cut -d/ -f1 || true)
+    fi
+    if [ -z "$old_ip" ] && [ -f "$stage_dir/etc/network/interfaces" ]; then
+        old_ip=$(awk '/^[[:space:]]*address[[:space:]]+/ {print $2}' "$stage_dir/etc/network/interfaces" "$stage_dir/etc/network/interfaces.d/"* 2>/dev/null \
+            | cut -d/ -f1 | grep -vE '^(0\.0\.0\.0|127\.|169\.254\.)' | head -n1 || true)
+    fi
+    if [ -z "$old_ip" ] && [ -d "$stage_dir/etc/systemd/network" ]; then
+        old_ip=$(grep -h -oE '^Address=([0-9]{1,3}\.){3}[0-9]{1,3}' "$stage_dir/etc/systemd/network/"*.network 2>/dev/null \
+            | cut -d= -f2 | grep -vE '^(0\.0\.0\.0|127\.|169\.254\.)' | head -n1 || true)
+    fi
+
+    # 2. Netplan (Ubuntu 18.04 - 26.04+)
+    if [ -d "$stage_dir/etc/netplan" ] && [ -n "$live_iface" ] && [ -n "$live_ip_cidr" ]; then
+        local target_np
+        target_np=$(find "$stage_dir/etc/netplan" -maxdepth 1 -type f \( -name "*.yaml" -o -name "*.yml" \) | sort | head -n1 || true)
+
+        if [ -n "$target_np" ]; then
+            local old_gw old_ip_cidr old_np_iface
+            old_gw=$(awk '
+                /^[[:space:]]*-?[[:space:]]*via:[[:space:]]*/ {
+                    val=$0; sub(/.*via:[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+                    if (val ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) { print val; exit }
+                }
+                /^[[:space:]]*gateway4:[[:space:]]*/ {
+                    val=$0; sub(/.*gateway4:[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+                    if (val ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) { print val; exit }
+                }
+            ' "$target_np" 2>/dev/null || true)
+            old_ip_cidr=$(grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}\b' "$target_np" 2>/dev/null | grep -vE '^(0\.0\.0\.0|127\.|169\.254\.)' | head -n1 || true)
+            local old_np_ip="${old_ip_cidr%/*}"
+
+            # Rename primary interface key if kernel/hypervisor renamed NIC (e.g. eth0/ens18 -> enp1s0)
+            old_np_iface=$(awk '
+                /^[[:space:]]*ethernets:[[:space:]]*$/ { in_eth=1; next }
+                in_eth && /^[[:space:]]*[a-zA-Z0-9._-]+:[[:space:]]*$/ {
+                    gsub(/^[[:space:]]+|:.*$/, "")
+                    if ($0 != "match" && $0 != "nameservers" && $0 != "routes" && $0 != "addresses") { print $0; exit }
+                }
+            ' "$target_np" || true)
+
+            if [ -n "$old_np_iface" ] && [ "$old_np_iface" != "$live_iface" ] && ! grep -qE "^[[:space:]]*${live_iface}:" "$target_np"; then
+                print_msg " -> Renaming Netplan interface '${old_np_iface}' -> '${live_iface}'."
+                local esc_iface="${old_np_iface//./\\.}"
+                sed -i -E "s|^([[:space:]]*)${esc_iface}:|\1${live_iface}:|" "$target_np"
+            fi
+
+            if [ -n "$old_ip_cidr" ]; then
+                local esc_cidr="${old_ip_cidr//./\\.}"
+                local esc_ip="${old_np_ip//./\\.}"
+                sed -i -E "s|\b${esc_cidr}\b|${live_ip_cidr}|g" "$target_np"
+                sed -i -E "s|\b${esc_ip}\b|${live_ip}|g" "$target_np"
+            fi
+            if [[ "$old_gw" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [ -n "$live_gw" ]; then
+                local esc_gw="${old_gw//./\\.}"
+                sed -i -E "s|\b${esc_gw}\b|${live_gw}|g" "$target_np"
+            fi
+            sed -i -E "s|addresses:[[:space:]]*\[[0-9\., ]+\]|addresses: [${live_dns}]|g" "$target_np"
+
+            if [ -n "$live_mac1" ]; then
+                awk -v iface="^[[:space:]]*${live_iface}:" -v mac="${live_mac1}" \
+                    '$0 ~ iface { m=1 } m && /macaddress:/ { sub(/macaddress:.*/, "macaddress: " mac); m=0 } 1' \
+                    "$target_np" > "${target_np}.tmp" && mv "${target_np}.tmp" "$target_np"
+            fi
+            if [ -n "$live_mac2" ] && [ -n "$live_iface_sec" ]; then
+                awk -v iface="^[[:space:]]*${live_iface_sec}:" -v mac="${live_mac2}" \
+                    '$0 ~ iface { m=1 } m && /macaddress:/ { sub(/macaddress:.*/, "macaddress: " mac); m=0 } 1' \
+                    "$target_np" > "${target_np}.tmp" && mv "${target_np}.tmp" "$target_np"
+            fi
+            chmod 600 "$stage_dir/etc/netplan/"*.yaml 2>/dev/null || true
+        else
+            if [ -d /etc/netplan ] && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
+                cp -a /etc/netplan/*.yaml "$stage_dir/etc/netplan/"
+            else
+                cat <<EOF > "$stage_dir/etc/netplan/99-kamikaze-live.yaml"
+network:
+  version: 2
+  ethernets:
+    ${live_iface}:
+      addresses:
+        - ${live_ip_cidr}
+      routes:
+        - to: default
+          via: ${live_gw}
+      nameservers:
+        addresses: [${live_dns}]
+EOF
+            fi
+            chmod 600 "$stage_dir/etc/netplan/"*.yaml 2>/dev/null || true
+        fi
+
+    # 3. ifupdown (Debian / classic Ubuntu)
+    elif [ -f "$stage_dir/etc/network/interfaces" ] && [ -n "$live_iface" ] && [ -n "$live_ip_cidr" ]; then
+        local if_file="$stage_dir/etc/network/interfaces"
+        local old_if
+        old_if=$(awk '/^[[:space:]]*(auto|allow-hotplug)[[:space:]]+/ && $2 != "lo" {print $2; exit}' "$if_file" || true)
+        if [ -n "$old_if" ] && [ "$old_if" != "$live_iface" ]; then
+            print_msg " -> Renaming ifupdown interface '${old_if}' -> '${live_iface}'."
+            sed -i -E "s|\b${old_if}\b|${live_iface}|g" "$if_file"
+        fi
+        if [ -n "$old_ip" ] && [ "$old_ip" != "$live_ip" ]; then
+            local esc_old="${old_ip//./\\.}"
+            sed -i -E "s|\b${esc_old}(/[0-9]+)?\b|${live_ip_cidr}|g" "$if_file"
+        fi
+        if [ -n "$live_gw" ]; then
+            sed -i -E "s|^([[:space:]]*gateway[[:space:]]+).*|\1${live_gw}|" "$if_file"
+        fi
+
+    # 4. systemd-networkd (without Netplan)
+    elif [ -d "$stage_dir/etc/systemd/network" ] && [ -n "$live_iface" ] && [ -n "$live_ip_cidr" ] && [ ! -d "$stage_dir/etc/NetworkManager" ]; then
+        if ! ls "$stage_dir/etc/systemd/network/"*.network >/dev/null 2>&1; then
+            cat <<EOF > "$stage_dir/etc/systemd/network/10-kamikaze-live.network"
+[Match]
+Name=${live_iface}
+
+[Network]
+Address=${live_ip_cidr}
+Gateway=${live_gw}
+DNS=$(echo "$live_dns" | awk -F',' '{print $1}' | xargs)
+EOF
+        elif [ -n "$old_ip" ] && [ "$old_ip" != "$live_ip" ]; then
+            local esc_old="${old_ip//./\\.}"
+            sed -i -E "s|\b${esc_old}(/[0-9]+)?\b|${live_ip_cidr}|g" "$stage_dir/etc/systemd/network/"*.network
+            [ -n "$live_gw" ] && sed -i -E "s|^Gateway=.*|Gateway=${live_gw}|" "$stage_dir/etc/systemd/network/"*.network
+        fi
+
+    # 5. NetworkManager (RHEL / Rocky / Alma / Fedora)
+    elif [ -d "$stage_dir/etc/NetworkManager/system-connections" ] && [ -n "$live_iface" ] && [ -n "$live_ip_cidr" ]; then
+        if [ -n "$old_ip" ] && [ "$old_ip" != "$live_ip" ]; then
+            local esc_old="${old_ip//./\\.}"
+            find "$stage_dir/etc/NetworkManager/system-connections" -type f -exec \
+                sed -i -E "s|\b${esc_old}(/[0-9]+)?\b|${live_ip_cidr}|g" {} +
+        fi
+    fi
+
+    # 6. Automated Service & SQL Dump IP Remapping (Smart Identity Migration)
+    if [ -n "$old_ip" ] && [ -n "$live_ip" ] && [ "$old_ip" != "$live_ip" ]; then
+        local esc_old="${old_ip//./\\.}"
+        _sed_inplace_preserve() {
+            local pat="$1" target_f="$2"
+            local tmp_f="${target_f}.borg_remap_$$"
+            if sed -E "$pat" "$target_f" > "$tmp_f" 2>/dev/null; then
+                chown --reference="$target_f" "$tmp_f" 2>/dev/null || true
+                chmod --reference="$target_f" "$tmp_f" 2>/dev/null || true
+                mv -f "$tmp_f" "$target_f"
+            else
+                rm -f "$tmp_f" 2>/dev/null || true
+            fi
+        }
+
+        print_msg "Identity detected: Old IP $old_ip found in backup. Remapping to new Live IP $live_ip..."
+        local -a remap_dirs=()
+        local d
+        local match_f
+        for d in \
+            "$stage_dir/etc/postfix" \
+            "$stage_dir/etc/dovecot" \
+            "$stage_dir/etc/apache2" \
+            "$stage_dir/etc/httpd" \
+            "$stage_dir/etc/nginx" \
+            "$stage_dir/etc/bind" \
+            "$stage_dir/var/www/vhosts" \
+            "$stage_dir/var/www/clients" \
+            "$stage_dir/usr/local/psa/admin/conf"
+        do
+            [ -d "$d" ] && remap_dirs+=("$d")
+        done
+        if [ -f "$stage_dir/etc/hosts" ] && [ ! -L "$stage_dir/etc/hosts" ] && grep -qF -- "$old_ip" "$stage_dir/etc/hosts" 2>/dev/null; then
+            _sed_inplace_preserve "s/\b${esc_old}\b/${live_ip}/g" "$stage_dir/etc/hosts"
+        fi
+        if [ "${#remap_dirs[@]}" -gt 0 ]; then
+            while IFS= read -r -d '' match_f; do
+                [ -L "$match_f" ] && continue
+                _sed_inplace_preserve "s/\b${esc_old}\b/${live_ip}/g" "$match_f"
+            done < <(grep -rZlI -F -- "$old_ip" "${remap_dirs[@]}" 2>/dev/null || true)
+        fi
+        print_msg " -> Service configuration successfully remapped."
+
+        print_msg "Searching for SQL database dumps to patch..."
+        while IFS= read -r -d '' match_f; do
+            grep -qI -F -- "$old_ip" "$match_f" 2>/dev/null || continue
+            _sed_inplace_preserve "s/\b${esc_old}\b/${live_ip}/g" "$match_f"
+        done < <(find "$stage_dir" -type f -name "*.sql" -print0 2>/dev/null || true)
+        print_msg " -> SQL Database dumps patched successfully."
+    fi
+}
+
+rebuild_initramfs_and_grub_in_chroot() {
+    local stage_dir="$1"
+    local live_root_uuid
+    live_root_uuid=$(findmnt -n -o UUID / 2>/dev/null | head -n1 || true)
+
+    # Clean stale hardcoded resume=UUID= or root=UUID= overrides in /etc/default/grub*
+    if [ -f "$stage_dir/etc/default/grub" ]; then
+        sed -i -E 's/resume=UUID=[^ "'\'']*//g' "$stage_dir/etc/default/grub"
+        if [ -n "$live_root_uuid" ]; then
+            sed -i -E "s/root=UUID=[^ \"']*/root=UUID=${live_root_uuid}/g" "$stage_dir/etc/default/grub"
+        fi
+    fi
+    if [ -d "$stage_dir/etc/default/grub.d" ]; then
+        find "$stage_dir/etc/default/grub.d" -type f -name "*.cfg" -exec \
+            sed -i -E 's/resume=UUID=[^ "'\'']*//g' {} + 2>/dev/null || true
+    fi
+
+    chroot "$stage_dir" /bin/sh -c '
+        set -e
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+        echo " -> [Chroot] Detecting initramfs generator..."
+        if command -v dracut >/dev/null 2>&1; then
+            echo " -> [Chroot] Using dracut (--no-hostonly across all installed kernels)..."
+            built=0
+            for kdir in /lib/modules/*; do
+                [ -d "$kdir" ] || continue
+                kver="$(basename "$kdir")"
+                [ -e "/boot/vmlinuz-$kver" ] || [ -e "/boot/vmlinux-$kver" ] || continue
+                dracut --force --no-hostonly --kver "$kver" && built=1
+            done
+            if [ "$built" -eq 0 ]; then
+                dracut --force --no-hostonly --regenerate-all
+            fi
+        elif command -v update-initramfs >/dev/null 2>&1; then
+            echo " -> [Chroot] Using update-initramfs..."
+            for kdir in /lib/modules/*; do
+                [ -d "$kdir" ] || continue
+                kver="$(basename "$kdir")"
+                [ -e "/boot/vmlinuz-$kver" ] || continue
+                if [ -e "/boot/initrd.img-$kver" ]; then
+                    update-initramfs -u -k "$kver"
+                else
+                    update-initramfs -c -k "$kver"
+                fi
+            done
+        elif command -v mkinitcpio >/dev/null 2>&1; then
+            echo " -> [Chroot] Using mkinitcpio..."
+            mkinitcpio -P
+        else
+            echo " -> [Chroot][WARNING] No known initramfs generator found (dracut/update-initramfs/mkinitcpio)."
+        fi
+
+        echo " -> [Chroot] Detecting bootloader configuration tool..."
+        if command -v update-grub >/dev/null 2>&1; then
+            update-grub
+        elif command -v grub2-mkconfig >/dev/null 2>&1; then
+            mkdir -p /boot/grub2
+            grub2-mkconfig -o /boot/grub2/grub.cfg
+            for efi_cfg in /boot/efi/EFI/*/grub.cfg; do
+                [ -f "$efi_cfg" ] || continue
+                if ! grep -q "configfile" "$efi_cfg" 2>/dev/null; then
+                    grub2-mkconfig -o "$efi_cfg"
+                fi
+            done
+        elif command -v grub-mkconfig >/dev/null 2>&1; then
+            mkdir -p /boot/grub
+            grub-mkconfig -o /boot/grub/grub.cfg
+        elif command -v bootctl >/dev/null 2>&1 && [ -d /boot/efi/loader ]; then
+            bootctl update || true
+        else
+            echo " -> [Chroot][ERROR] No bootloader config tool found!" >&2
+            exit 1
+        fi
+    '
+}
+
+install_live_bootloader() {
+    local mode="${1:-full}" # full | modules-only | cfg-only
+    local arch
+    arch=$(uname -m)
+    local efi_target="x86_64-efi"
+    [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] && efi_target="arm64-efi"
+
+    local grub_inst="" 
+    if command -v grub-install >/dev/null 2>&1; then grub_inst="grub-install"
+    elif command -v grub2-install >/dev/null 2>&1; then grub_inst="grub2-install"
+    fi
+
+    # systemd-boot fallback when GRUB is absent
+    if [ -z "$grub_inst" ] && command -v bootctl >/dev/null 2>&1 && [ -d /sys/firmware/efi ]; then
+        print_msg "GRUB not present; updating systemd-boot via bootctl..."
+        bootctl install --esp-path=/boot/efi || bootctl update --esp-path=/boot/efi
+        return $?
+    fi
+
+    if [ "$mode" != "cfg-only" ]; then
+        [ -z "$grub_inst" ] && return 1
+        if [ -d "/sys/firmware/efi" ]; then
+            print_msg "UEFI boot detected. Installing GRUB for ${efi_target}..."
+            if ! mountpoint -q /boot/efi; then
+                mount /boot/efi 2>/dev/null || echo "[WARNING] Failed to mount /boot/efi."
+            fi
+            # Install both NVRAM entry and fallback removable path (\EFI\BOOT\BOOTX64.EFI)
+            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --recheck || true
+            "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --removable --recheck || return 1
+        else
+            print_msg "Legacy BIOS detected. Discovering all underlying physical boot disks..."
+            local -a boot_disks=()
+            mapfile -t boot_disks < <(get_physical_boot_disks)
+            if [ "${#boot_disks[@]}" -eq 0 ]; then
+                echo "[ERROR] Could not resolve any physical boot disk!" >&2
+                return 1
+            fi
+            local disk installed_any=false
+            for disk in "${boot_disks[@]}"; do
+                print_msg " -> Installing GRUB to MBR of $disk..."
+                if "$grub_inst" "$disk" --target=i386-pc --recheck; then
+                    installed_any=true
+                else
+                    echo "[WARNING] Failed installing GRUB to $disk" >&2
+                fi
+            done
+            [ "$installed_any" = true ] || return 1
+        fi
+    fi
+
+    if [ "$mode" != "modules-only" ]; then
+        if command -v update-grub >/dev/null 2>&1; then
+            update-grub || return 1
+        elif command -v grub2-mkconfig >/dev/null 2>&1; then
+            mkdir -p /boot/grub2 && grub2-mkconfig -o /boot/grub2/grub.cfg || return 1
+        elif command -v grub-mkconfig >/dev/null 2>&1; then
+            mkdir -p /boot/grub && grub-mkconfig -o /boot/grub/grub.cfg || return 1
+        else
+            return 1
+        fi
+        # Cross-distro safety: mirror grub.cfg when host GRUB modules live in /boot/grub2 vs /boot/grub
+        if [ -f /boot/grub/grub.cfg ] && [ -d /boot/grub2 ] && [ ! -L /boot/grub2 ]; then
+            cp -f /boot/grub/grub.cfg /boot/grub2/grub.cfg 2>/dev/null || true
+        elif [ -f /boot/grub2/grub.cfg ] && [ -d /boot/grub ] && [ ! -L /boot/grub ]; then
+            cp -f /boot/grub2/grub.cfg /boot/grub/grub.cfg 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
+self_heal_live_bootloader() {
+    local live_efi_uuid="${1:-}"
+    local use_host_grub="${2:-false}"
+    local arch efi_target
+    arch=$(uname -m)
+    efi_target="x86_64-efi"
+    [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] && efi_target="arm64-efi"
+
+    print_msg "[Self-Heal] Initial bootloader install failed. Running automated recovery steps..."
+
+    # 1. Refresh shell command cache & dynamic linker cache after live userspace swap
+    hash -r 2>/dev/null || true
+    ldconfig 2>/dev/null || true
+
+    # 2. Purge stale device.map files inherited from source hardware
+    rm -f /boot/grub/device.map /boot/grub2/device.map 2>/dev/null || true
+
+    # 3. Ensure /boot, /boot/efi, and efivarfs are mounted
+    if ! mountpoint -q /boot 2>/dev/null && awk '(!/^[[:space:]]*#/ && $2 == "/boot") { found=1 } END { exit !found }' /etc/fstab 2>/dev/null; then
+        mount /boot 2>/dev/null || true
+    fi
+
+    if [ -d "/sys/firmware/efi" ]; then
+        mkdir -p /boot/efi
+        if ! mountpoint -q /boot/efi 2>/dev/null; then
+            mount /boot/efi 2>/dev/null \
+                || { [ -n "$live_efi_uuid" ] && mount "/dev/disk/by-uuid/$live_efi_uuid" /boot/efi 2>/dev/null; } \
+                || true
+        fi
+        if [ -d /sys/firmware/efi/efivars ] && ! mountpoint -q /sys/firmware/efi/efivars 2>/dev/null; then
+            mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+        fi
+    fi
+
+    # 4. If firmware mode changed (e.g. BIOS backup restored onto UEFI host or vice versa),
+    #    install only the required GRUB target modules/binaries without interactive debconf prompts
+    if [ "$use_host_grub" != "true" ]; then
+        local need_target_dir="" apt_pkgs="" dnf_pkgs=""
+        if [ -d "/sys/firmware/efi" ]; then
+            need_target_dir="$efi_target"
+            if [ "$efi_target" = "arm64-efi" ]; then
+                apt_pkgs="grub2-common grub-efi-arm64-bin"
+                dnf_pkgs="grub2-efi-aa64 grub2-efi-aa64-modules"
+            else
+                apt_pkgs="grub2-common grub-efi-amd64-bin"
+                dnf_pkgs="grub2-efi-x64 grub2-efi-x64-modules"
+            fi
+        else
+            need_target_dir="i386-pc"
+            apt_pkgs="grub2-common grub-pc-bin"
+            dnf_pkgs="grub2-pc grub2-pc-modules"
+        fi
+
+        if { ! command -v grub-install >/dev/null 2>&1 && ! command -v grub2-install >/dev/null 2>&1; } \
+           || { [ ! -d "/usr/lib/grub/$need_target_dir" ] && [ ! -d "/usr/lib/grub2/$need_target_dir" ]; }; then
+            print_msg "[Self-Heal] Missing GRUB binary or target modules ($need_target_dir). Attempting online package install..."
+            # Ensure working DNS if /etc/resolv.conf is a dangling systemd-resolved symlink after rsync
+            if [ ! -s /etc/resolv.conf ]; then
+                rm -f /etc/resolv.conf 2>/dev/null || true
+                printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null || true
+            fi
+           if command -v apt-get >/dev/null 2>&1; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq 2>/dev/null || true
+                apt-get install -yqq $apt_pkgs 2>/dev/null || true
+            elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y -q $dnf_pkgs 2>/dev/null || true
+            fi
+            hash -r 2>/dev/null || true
+        fi
+    fi
+
+    # 5. Retry standard installation first after cleanup/package repair
+    if [ "$use_host_grub" = "true" ]; then
+        if install_live_bootloader "cfg-only"; then
+            print_msg "[Self-Heal] Bootloader configuration recovery succeeded."
+            return 0
+        fi
+    else
+        if install_live_bootloader "full"; then
+            print_msg "[Self-Heal] Bootloader installation recovery succeeded."
+            return 0
+        fi
+    fi
+
+    # 6. Resilient fallback flags (--no-nvram on UEFI, --force on BIOS, direct grub-mkconfig)
+    local grub_inst=""
+    if command -v grub-install >/dev/null 2>&1; then grub_inst="grub-install"
+    elif command -v grub2-install >/dev/null 2>&1; then grub_inst="grub2-install"
+    fi
+
+    local inst_ok=false
+    if [ "$use_host_grub" = "true" ]; then
+        inst_ok=true
+    elif [ -n "$grub_inst" ]; then
+        if [ -d "/sys/firmware/efi" ]; then
+            print_msg "[Self-Heal] Retrying UEFI GRUB with --no-nvram --removable (bypasses NVRAM/efibootmgr errors)..."
+            if "$grub_inst" --target="$efi_target" --efi-directory=/boot/efi --bootloader-id=GRUB --no-nvram --removable --recheck; then
+                inst_ok=true
+            fi
+        else
+            print_msg "[Self-Heal] Retrying BIOS GRUB with --force across all physical boot disks..."
+            local -a boot_disks=()
+            mapfile -t boot_disks < <(get_physical_boot_disks)
+            local disk
+            for disk in "${boot_disks[@]+"${boot_disks[@]}"}"; do
+                if "$grub_inst" "$disk" --target=i386-pc --force --recheck; then
+                    inst_ok=true
+                fi
+            done
+        fi
+    fi
+
+    if [ "$inst_ok" = true ]; then
+        local cfg_ok=false
+        if command -v update-grub >/dev/null 2>&1 && update-grub; then
+            cfg_ok=true
+        elif command -v grub-mkconfig >/dev/null 2>&1 && mkdir -p /boot/grub && grub-mkconfig -o /boot/grub/grub.cfg; then
+            cfg_ok=true
+        elif command -v grub2-mkconfig >/dev/null 2>&1 && mkdir -p /boot/grub2 && grub2-mkconfig -o /boot/grub2/grub.cfg; then
+            cfg_ok=true
+        fi
+        if [ "$cfg_ok" = true ]; then
+            print_msg "[Self-Heal] Fallback bootloader recovery succeeded."
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+print_bootloader_recovery_guide() {
+    local stage_dir="$1"
+    local live_efi_uuid="${2:-}"
+    local saved_log="${3:-}"
+    local arch efi_target fw_mode
+    arch=$(uname -m)
+    efi_target="x86_64-efi"
+    [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] && efi_target="arm64-efi"
+    [ -d "/sys/firmware/efi" ] && fw_mode="UEFI (${efi_target})" || fw_mode="Legacy BIOS (i386-pc)"
+
+    local -a boot_disks=()
+    mapfile -t boot_disks < <(get_physical_boot_disks)
+    local root_src root_uuid efi_mnt
+    root_src=$(findmnt -n -t noautofs -o SOURCE / 2>/dev/null | head -n1 || echo "unknown")
+    root_uuid=$(findmnt -n -t noautofs -o UUID / 2>/dev/null | head -n1 || echo "unknown")
+    efi_mnt=$(findmnt -n -t noautofs -o SOURCE /boot/efi 2>/dev/null | head -n1 || echo "NOT MOUNTED")
+
+    echo ""
+    echo "============================================================================="
+    echo "  CRITICAL: BOOTLOADER REPAIR REQUIRED - DO NOT REBOOT YET"
+    echo "============================================================================="
+    echo "The filesystem swap completed, so this SSH session is running in a volatile"
+    echo "state. Keep this shell open until GRUB is repaired."
+    echo ""
+    echo "Detected System State:"
+    echo "  Firmware / Arch : $fw_mode / $arch"
+    echo "  Root Device     : $root_src (UUID=$root_uuid)"
+    echo "  Boot Disks      : ${boot_disks[*]:-NONE DETECTED}"
+    echo "  /boot/efi Mount : $efi_mnt (Captured EFI UUID: ${live_efi_uuid:-none})"
+    echo "  GRUB Modules    : $(ls -d /usr/lib/grub/* /usr/lib/grub2/* 2>/dev/null | xargs || echo 'NONE FOUND')"
+    echo "  Staging Dir     : $stage_dir (preserved for inspection)"
+    [ -n "$saved_log" ] && echo "  Restore Log     : $saved_log"
+    echo ""
+    echo "Step 1 - Inspect the exact error above, then repair GRUB:"
+    if [ -d "/sys/firmware/efi" ]; then
+        local efi_pkg_arch="amd64"
+        [ "$efi_target" = "arm64-efi" ] && efi_pkg_arch="arm64"
+        echo "  mount /boot/efi 2>/dev/null || mount /dev/disk/by-uuid/${live_efi_uuid:-<EFI_UUID>} /boot/efi"
+        echo "  apt-get update && apt-get install -y grub2-common grub-efi-${efi_pkg_arch}-bin"
+        echo "  grub-install --target=${efi_target} --efi-directory=/boot/efi --bootloader-id=GRUB --no-nvram --removable --recheck"
+        echo "  update-grub || grub-mkconfig -o /boot/grub/grub.cfg"
+    else
+        [ "${#boot_disks[@]}" -eq 0 ] && boot_disks=("/dev/sda")
+        local d
+        echo "  rm -f /boot/grub/device.map /boot/grub2/device.map"
+        echo "  apt-get update && apt-get install -y grub2-common grub-pc-bin"
+        for d in "${boot_disks[@]}"; do
+            echo "  grub-install --target=i386-pc --recheck $d   # add --force if GPT lacks a bios_grub partition"
+        done
+        echo "  update-grub || grub-mkconfig -o /boot/grub/grub.cfg"
+    fi
+    echo ""
+    echo "Step 2 - Verify kernel & initrd entries exist in grub.cfg:"
+    echo "  grep -E 'menuentry|vmlinuz|initrd' /boot/grub/grub.cfg /boot/grub2/grub.cfg 2>/dev/null | head -n 20"
+    echo ""
+    echo "Step 3 - Clean up staging dir and reboot via SysRq (normal 'reboot' may fail):"
+    echo "  rm -rf '${stage_dir}'"
+    echo "  sync; echo 1 > /proc/sys/kernel/sysrq; echo s > /proc/sysrq-trigger; sleep 2"
+    echo "  echo u > /proc/sysrq-trigger; sleep 2; echo b > /proc/sysrq-trigger"
+    echo ""
+    echo "If this session drops before repair, boot your provider's Rescue System,"
+    echo "mount $root_src to /mnt, bind /dev /proc /sys /run, chroot /mnt, and run Step 1."
+    echo "============================================================================="
+}
+
+do_restore_live() {
+    garbage_collector
+
+    # Parse flexible CLI flags (positional archive remains supported)
+    shift || true
+    local archive=""
+    local stage_dir="${CONF_RESTORE_STAGE_DIR:-/restore_stage}"
+    local dry_run=false
+    local no_reboot=false
+    local skip_ip_remap="${CONF_SKIP_IP_REMAP:-false}"
+    local skip_ip_remap_cli=false
+    local keep_host_kernel="${CONF_KEEP_HOST_KERNEL:-missing}" # missing | fallback | always | never
+    local force_space=false
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run)            dry_run=true; shift ;;
+            --no-reboot)          no_reboot=true; shift ;;
+            --skip-ip-remap)      skip_ip_remap=true; skip_ip_remap_cli=true; shift ;;
+            --force-space)        force_space=true; shift ;;
+            --stage-dir)          stage_dir="${2:-}"; shift 2 ;;
+            --stage-dir=*)        stage_dir="${1#*=}"; shift ;;
+            --keep-host-kernel)   keep_host_kernel="${2:-missing}"; shift 2 ;;
+            --keep-host-kernel=*) keep_host_kernel="${1#*=}"; shift ;;
+            --archive)            archive="${2:-}"; shift 2 ;;
+            --archive=*)          archive="${1#*=}"; shift ;;
+            -*)                   die "Unknown restore-live option: $1" ;;
+            *)                    [ -z "$archive" ] && archive="$1"; shift ;;
+        esac
+    done
+
+    setup_ssh_connection
+    sync_borg_version
+    select_repository
+
+    if [ -z "$archive" ]; then
+        archive=$(select_archive) || exit 1
+    fi
+    archive=$(echo -n "$archive" | tr -d '\r' | xargs)
     if [ -z "$archive" ]; then
         die "Archive selection resulted in an empty string. Aborting."
     fi
 
-    local stage_dir="/restore_stage"
+    # Guard stage_dir against critical system directories
+    stage_dir="${stage_dir%/}"
+    [ -z "$stage_dir" ] && die "Invalid empty --stage-dir."
+    local fdir
+    for fdir in / /etc /proc /sys /dev /boot /usr /bin /sbin /lib /lib32 /lib64 /run /root /var /opt /srv; do
+        if [ "$stage_dir" = "$fdir" ] || [[ "$fdir" != "/" && "$stage_dir" == "$fdir/"* ]]; then
+            die "Staging directory '$stage_dir' intersects system path '$fdir'. Choose an isolated path (e.g. /restore_stage)."
+        fi
+    done
+
+    if [ "$skip_ip_remap_cli" = false ]; then
+        echo ""
+        if [ "$skip_ip_remap" = true ]; then
+            read -p "Restoring onto the SAME server the backup was taken from (skip network/IP remapping)? (Y/n) " -n 1 -r
+            echo
+            if [[ $REPLY =~ ^[Nn]$ ]]; then
+                skip_ip_remap=false
+            else
+                skip_ip_remap=true
+            fi
+        else
+            read -p "Restoring onto the SAME server the backup was taken from (skip network/IP remapping)? (y/N) " -n 1 -r
+            echo
+            if [[ $REPLY =~ ^[Yy]$ ]]; then
+                skip_ip_remap=true
+            else
+                skip_ip_remap=false
+            fi
+        fi
+    fi
+
+    local host_kernel_desc
+    case "$keep_host_kernel" in
+        missing)  host_kernel_desc="Inject only if archive has no kernel (mode: missing)" ;;
+        fallback) host_kernel_desc="Inject alongside archive kernels (mode: fallback)" ;;
+        always)   host_kernel_desc="Inject alongside archive kernels (mode: always)" ;;
+        never)    host_kernel_desc="Disabled - use archive kernel only (mode: never)" ;;
+        *)        die "Invalid --keep-host-kernel value '$keep_host_kernel' (expected: missing|fallback|always|never)." ;;
+    esac
 
     print_msg "WARNING: LIVE KAMIKAZE RESTORE INITIATED"
-    echo "Target: $CONF_MACHINE_NAME"
-    echo "Archive: $archive"
-    echo "This will extract the backup and overwrite the currently running minimal OS."
-    echo "Exclusion directories (e.g. /dev, /proc) will NOT be touched or deleted."
-    echo "SSH connectivity will likely sever at the end, followed by a hard reset."
-    read -p "Are you absolutely sure you want to overwrite this server? (y/N) " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        die "Aborted."
+    echo "Target  . . . . . . . . . . . . . .: $CONF_MACHINE_NAME"
+    echo "Archive . . . . . . . . . . . . . .: $archive"
+    echo "Staging Dir . . . . . . . . . . . .: $stage_dir"
+    echo "Dry Run . . . . . . . . . . . . . .: $dry_run"
+    echo "No Reboot . . . . . . . . . . . . .: $no_reboot"
+    echo "Host Kernel Mode  . . . . . . . . .: $host_kernel_desc"
+    echo "Skip IP Remap (same server restore): $skip_ip_remap"
+    echo "Excluded paths in CONF_EXCLUDES will NOT be extracted and will remain untouched on disk."
+    if [ "$dry_run" = false ]; then
+        echo "SSH connectivity will likely sever at the end, followed by a hard reset."
+        read -p "Are you absolutely sure you want to overwrite this server? (y/N) " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            die "Aborted."
+        fi
     fi
 
     # ==============================================================================
     # THE SIGHUP SHIELD (Bash-Native Session Detachment)
     # ==============================================================================
     local log_file="/dev/shm/kamikaze_restore.log"
+    local rc_file="/dev/shm/kamikaze_restore_rc_$$"
     > "$log_file"
+    echo "1" > "$rc_file"
 
     print_msg "Engaging native SIGHUP shield..."
     echo "The restore is detaching from the terminal to protect against SSH disconnects."
-    echo "If your connection drops, the server WILL continue the restore and reboot automatically."
     echo "Live progress will now be streamed below:"
     echo "--------------------------------------------------------------------------------"
 
     {
-        trap '' HUP PIPE # Render this subshell immune to disconnects and broken pipes
+        trap '' HUP PIPE
 
-    # 1. Break Stale Locks
-    print_msg "Clearing any stale repository locks..."
-    borg break-lock || true
+        local rsync_filter_file="/dev/shm/borg_restore_rsync_$$.filter"
+        USE_HOST_GRUB_INSTALL=false
+        NEED_TWO_PHASE_USR_SYNC=false
+        EXTRA_LIVE_PROTECT_PATHS=()
+        NEED_LIVE_SWAPFILE=""
+        local live_boot_presynced=false
+        local live_swap_started=false
+        local stage_self_bound=false
 
-    # 2. Hardware State Capture
-    print_msg "Capturing current hardware network configurations and UUIDs..."
-    local safe_hw_dir="/tmp/safe_hw_config"
-    mkdir -p "$safe_hw_dir"
-    
-    if [ -d /etc/netplan ]; then
-        cp -a /etc/netplan "$safe_hw_dir/"
-    fi
+        # Guaranteed chroot-mount teardown on ANY error/exit so /dev or /boot is never left bound inside $stage_dir
+        cleanup_live_restore() {
+            local exit_rc=$?
+            echo "$exit_rc" > "$rc_file" 2>/dev/null || true
+            local m
+            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
+                if mountpoint -q "$m" 2>/dev/null; then
+                    umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+                fi
+            done
+            if [ "$stage_self_bound" = true ] && mountpoint -q "$stage_dir" 2>/dev/null; then
+                umount "$stage_dir" 2>/dev/null || umount -l "$stage_dir" 2>/dev/null || true
+            fi
+            if [ "$live_boot_presynced" = true ] && [ "$live_swap_started" = false ] && [ -d "$stage_dir/.live_boot_backup" ]; then
+                echo "[Self-Heal] Rolling back live /boot partition after pre-swap abort..."
+                rsync -aAX --exclude="efi" --exclude="lost+found" --delete "$stage_dir/.live_boot_backup/" /boot/ 2>/dev/null || true
+            fi
+            rm -f "$rsync_filter_file" 2>/dev/null || true
+            cleanup_temp_swap
+        }
+        trap cleanup_live_restore EXIT
 
-    # Capture LIVE Network State
-    local live_iface=$(ip -4 route show default | awk '{print $5}' | head -n1)
-    local live_gw=$(ip -4 route show default | awk '{print $3}' | head -n1)
-    local live_ip_cidr=$(ip -4 addr show dev "$live_iface" | grep -w inet | awk '{print $2}' | head -n1)
-    local live_ip="${live_ip_cidr%/*}"
-    local live_mac1=$(ip link show "$live_iface" | awk '/ether/ {print $2}')
-    
-    # Capture secondary vLAN interface MAC if it exists
-    local live_iface_sec=$(ip -o link show | awk -F': ' '$2 !~ /lo|'"$live_iface"'/ {print $2}' | tr -d ' ' | head -n1)
-    local live_mac2=""
-    if [ -n "$live_iface_sec" ]; then
-        live_mac2=$(ip link show "$live_iface_sec" | awk '/ether/ {print $2}')
-    fi
+        # 1. Break Stale Locks
+        print_msg "Clearing any stale repository locks..."
+        borg break-lock || true
 
-    # Extract up to 2 primary DNS servers (Fallback to 8.8.8.8 and 1.1.1.1 if empty)
-    local live_dns=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep -E '^[0-9]' | head -n 2 | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g')
-    if [ -z "$live_dns" ]; then live_dns="8.8.8.8, 1.1.1.1"; fi
-    
-    # Capture critical physical boot and swap UUIDs from the live minimal OS
-    local live_root_uuid live_boot_uuid live_efi_uuid live_swap_uuid
-    live_root_uuid=$(findmnt -n -o UUID / || true)
-    live_boot_uuid=$(findmnt -n -o UUID /boot || true)
-    live_efi_uuid=$(findmnt -n -o UUID /boot/efi || true)
-    live_swap_uuid=$(blkid -t TYPE=swap -s UUID -o value | head -n1 || true)
+        # 2. Hardware & Live Network State Capture
+        print_msg "Capturing current hardware network configurations and UUIDs..."
 
-    # 2.4 Pre-Flight Cleanup
-    print_msg "Purging stale staging areas to ensure accurate space calculations..."
-    if [ -d "$stage_dir" ]; then
-        chattr -R -i -a "$stage_dir" 2>/dev/null || true
-        rm -rf "${stage_dir:?}"
-    fi
-
-    # 2.5 Spatial Pre-Flight Check
-    print_msg "Calculating spatial requirements (checking disk space)..."
-    local required_bytes
-    required_bytes=$(borg info --json ::"$archive" 2>/dev/null | python3 -c "import sys, json; d=json.load(sys.stdin); print(d['archives'][0]['stats']['original_size']) if 'archives' in d else sys.exit(1)" 2>/dev/null)
-    
-    if [ -z "$required_bytes" ] || ! [[ "$required_bytes" =~ ^[0-9]+$ ]]; then
-        die "Failed to parse spatial requirements. Archive '$archive' is inaccessible or invalid."
-    fi
-
-    local free_bytes
-    free_bytes=$(df -B1 / | awk 'NR==2 {print $4}')
-    
-    # Add a 10% safety buffer for temporary files and Borg cache
-    local buffered_bytes=$(( required_bytes + (required_bytes / 10) ))
-    
-    if [ "$free_bytes" -lt "$buffered_bytes" ]; then
-        local req_gb=$(( buffered_bytes / 1024 / 1024 / 1024 ))
-        local free_gb=$(( free_bytes / 1024 / 1024 / 1024 ))
-        die "Insufficient disk space! Archive requires ~${req_gb}GB, but only ${free_gb}GB is free on /. You cannot stage a live restore here."
-    fi
-
-    # 3. Prepare Staging Area
-    print_msg "Triggering memory protection for extraction..."
-    setup_temp_swap
-    if [ -n "${BORG_TMP_SWAP:-}" ]; then
-        CONF_EXCLUDES+=("--exclude=$BORG_TMP_SWAP")
-    fi
-
-    print_msg "Creating staging area at $stage_dir..."
-    mkdir -p "$stage_dir"
-    cd "$stage_dir" || die "Failed to enter $stage_dir"
-
-    # 4. Extract Archive
-    print_msg "Extracting $archive to staging area..."
-    echo "The metadata sync and the restore can take some time, seemingly without further progress. Do not cancel!"
-    echo " "
-    borg extract --sparse --numeric-ids ::"$archive" || die "Extraction failed! Aborting immediately to prevent system wipe."
-
-    # ==============================================================================
-    # PRE-SWAP CONSOLIDATION: Hardware State Injection (Targeting Staging Area)
-    # ==============================================================================
-    print_msg "Injecting hardware configurations into staging area..."
-
-    # 1. FSTAB Patching
-    if [ -f "$stage_dir/etc/fstab" ]; then
-        # Use awk to reliably target mount points regardless of how the source block device was named
-        if [ -n "$live_root_uuid" ]; then
-            awk -v uuid="UUID=$live_root_uuid" '(!/^#/ && $2 == "/") { $1=uuid } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
+        local live_iface live_gw live_ip_cidr live_ip live_mac1 live_iface_sec live_mac2 live_dns
+        live_iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+        live_gw=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}' || true)
+        live_ip_cidr=""
+        live_mac1=""
+        if [ -n "$live_iface" ]; then
+            live_ip_cidr=$(ip -4 addr show dev "$live_iface" 2>/dev/null | awk '/inet / {print $2; exit}' || true)
+            live_mac1=$(ip link show "$live_iface" 2>/dev/null | awk '/ether/ {print $2; exit}' || true)
         fi
-        
-        if [ -n "$live_boot_uuid" ]; then
-            awk -v uuid="UUID=$live_boot_uuid" '(!/^#/ && $2 == "/boot") { $1=uuid } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
+        live_ip="${live_ip_cidr%/*}"
+
+        live_iface_sec=$(ip -o link show 2>/dev/null | awk -F': ' -v pri="${live_iface:-__none__}" '$2 != "lo" && $2 != pri && $2 !~ /^(docker|br-|veth|virbr|wg|tailscale)/ {sub(/@.*/, "", $2); print $2; exit}' || true)
+        live_mac2=""
+        [ -n "$live_iface_sec" ] && live_mac2=$(ip link show "$live_iface_sec" 2>/dev/null | awk '/ether/ {print $2; exit}' || true)
+
+        live_dns=""
+        if [ -f /run/systemd/resolve/resolv.conf ]; then
+            live_dns=$(awk '/^nameserver/ {print $2}' /run/systemd/resolve/resolv.conf 2>/dev/null | grep -E '^[0-9]' | grep -v '^127\.' | head -n 2 | paste -sd ',' - | sed 's/,/, /g' || true)
         fi
-        
-        if [ -n "$live_efi_uuid" ]; then
-            awk -v uuid="UUID=$live_efi_uuid" '(!/^#/ && $2 == "/boot/efi") { $1=uuid } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
+        [ -z "$live_dns" ] && live_dns=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf 2>/dev/null | grep -E '^[0-9]' | grep -v '^127\.' | head -n 2 | paste -sd ',' - | sed 's/,/, /g' || true)
+        if [ -z "$live_dns" ]; then live_dns="1.1.1.1, 8.8.8.8"; fi
+
+        local live_efi_uuid
+        live_efi_uuid=$(findmnt -n -t noautofs -o UUID /boot/efi 2>/dev/null | head -n1 || true)
+
+        # 2.4 Pre-Flight Cleanup (unmount any stale binds before removing)
+        print_msg "Purging stale staging areas to ensure accurate space calculations..."
+        if [ -d "$stage_dir" ]; then
+            local m
+            for m in "$stage_dir/boot/efi" "$stage_dir/boot" "$stage_dir/run" "$stage_dir/sys" "$stage_dir/proc" "$stage_dir/dev/pts" "$stage_dir/dev"; do
+                mountpoint -q "$m" 2>/dev/null && { umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true; }
+            done
+            chattr -R -i -a "$stage_dir" 2>/dev/null || true
+            rm -rf "${stage_dir:?}"
         fi
-        
-        # Handle Swap Partitions (Block Devices)
-        if [ -n "$live_swap_uuid" ]; then
-            awk -v uuid="UUID=$live_swap_uuid" '(!/^#/ && $3 == "swap" && $1 !~ /^\//) { $1=uuid } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
+
+        # 2.5 Spatial Pre-Flight Check (against actual mountpoint of $stage_dir)
+        print_msg "Calculating spatial requirements (checking disk space)..."
+        local required_bytes
+        required_bytes=$(borg info --json ::"$archive" 2>/dev/null | python3 -c "import sys, json; d=json.load(sys.stdin); print(d['archives'][0]['stats']['original_size']) if 'archives' in d else sys.exit(1)" 2>/dev/null || true)
+        if [ -z "$required_bytes" ] || ! [[ "$required_bytes" =~ ^[0-9]+$ ]]; then
+            die "Failed to parse spatial requirements. Archive '$archive' is inaccessible or invalid."
+        fi
+
+        local check_dir="$stage_dir"
+        while [ ! -d "$check_dir" ] && [ "$check_dir" != "/" ]; do
+            check_dir=$(dirname "$check_dir")
+        done
+        local free_bytes
+        free_bytes=$(df -P -B1 "$check_dir" | awk 'NR==2 {print $4}')
+        local buffered_bytes=$(( required_bytes + (required_bytes / 10) ))
+
+        if [ "$free_bytes" -lt "$buffered_bytes" ]; then
+            local req_gb=$(( buffered_bytes / 1024 / 1024 / 1024 ))
+            local free_gb=$(( free_bytes / 1024 / 1024 / 1024 ))
+            if [ "$force_space" = true ]; then
+                print_msg "[WARNING] Archive original size is ~${req_gb}GB with ${free_gb}GB free on $check_dir, continuing due to --force-space."
+            else
+                die "Insufficient disk space! Archive requires ~${req_gb}GB, but only ${free_gb}GB is free on $check_dir. (Use --force-space if exclusions reduce extraction size.)"
+            fi
+        fi
+
+        # 3. Prepare Staging Area & Strict Exclusions
+        print_msg "Triggering memory protection for extraction..."
+        setup_temp_swap
+
+        print_msg "Compiling strict exclusion & live-protection rules..."
+        build_restore_exclusions "$stage_dir" "$rsync_filter_file"
+
+        print_msg "Creating staging area at $stage_dir..."
+        mkdir -p "$stage_dir"
+        cd "$stage_dir" || die "Failed to enter $stage_dir"
+
+        # 4. Extract Archive (skipping all excluded paths so they never consume staging space)
+        print_msg "Extracting $archive to staging area (excluded paths skipped)..."
+        echo "The metadata sync and the restore can take some time, seemingly without further progress. Do not cancel!"
+        echo " "
+        borg extract --sparse --numeric-ids \
+            "${BORG_EXTRACT_EXCLUDES[@]+"${BORG_EXTRACT_EXCLUDES[@]}"}" \
+            ::"$archive" || die "Extraction failed! Aborting immediately to prevent system wipe."
+
+        # Leave $stage_dir immediately so later rm -rf "$stage_dir" never deletes CWD
+        cd / || true
+
+        # 4.1 Verify Architecture & Reconcile usrmerge Layout (Cross-Distro / Cross-Version)
+        verify_stage_architecture "$stage_dir"
+        reconcile_usrmerge "$stage_dir"
+
+        # ==============================================================================
+        # PRE-SWAP CONSOLIDATION: Cross-Distro Hardware & OS State Injection
+        # ==============================================================================
+        print_msg "Injecting hardware configurations into staging area..."
+        heal_fstab_and_storage "$stage_dir"
+        heal_network_config "$stage_dir" \
+            "$live_iface" "$live_ip_cidr" "$live_ip" "$live_gw" "$live_dns" \
+            "$live_mac1" "$live_iface_sec" "$live_mac2" "$skip_ip_remap"
+        inject_host_kernel_and_firmware "$stage_dir" "$keep_host_kernel"
+
+        # Hardware / Cloud-Init / Persistent Net Cleanup
+        mkdir -p "$stage_dir/etc/cloud" 2>/dev/null || true
+        touch "$stage_dir/etc/cloud/cloud-init.disabled" 2>/dev/null || true
+        rm -rf "$stage_dir/var/lib/cloud/"* 2>/dev/null || true
+        if [ "$skip_ip_remap" != true ]; then
+            rm -f "$stage_dir/etc/udev/rules.d/70-persistent-net.rules" 2>/dev/null || true
+            rm -f "$stage_dir/etc/udev/rules.d/80-net-setup-link.rules" 2>/dev/null || true
+        fi
+
+        # SELinux automatic relabel on first boot (RHEL / Rocky / Alma / Fedora)
+        if [ -f "$stage_dir/etc/selinux/config" ] && grep -qE '^[[:space:]]*SELINUX=(enforcing|permissive)' "$stage_dir/etc/selinux/config"; then
+            print_msg "[Self-Heal] SELinux active in archive; scheduling /.autorelabel for next boot..."
+            touch "$stage_dir/.autorelabel"
+        fi
+
+        # CPU Microcode Alignment (Distro-Agnostic)
+        local cpu_vendor target_microcode=""
+        cpu_vendor=$(awk '/^vendor_id/ {print $3; exit}' /proc/cpuinfo 2>/dev/null || true)
+        if [ "$cpu_vendor" = "GenuineIntel" ]; then
+            target_microcode="intel-microcode"
+        elif [ "$cpu_vendor" = "AuthenticAMD" ]; then
+            target_microcode="amd64-microcode"
+        fi
+        if [ -n "$target_microcode" ] && [ -d "$stage_dir/etc/systemd/system" ]; then
+            print_msg " -> Scheduling $target_microcode auto-install on next boot..."
+            mkdir -p "$stage_dir/usr/local/bin"
+            cat <<EOF > "$stage_dir/usr/local/bin/install-microcode-once.sh"
+#!/bin/bash
+until ping -c 1 1.1.1.1 >/dev/null 2>&1 || ping -c 1 8.8.8.8 >/dev/null 2>&1; do sleep 5; done
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -yqq $target_microcode || true
+elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q microcode_ctl || true
+elif command -v pacman >/dev/null 2>&1; then
+    pkg="${target_microcode}"; [ "\$pkg" = "intel-microcode" ] && pkg="intel-ucode" || pkg="amd-ucode"
+    pacman -Sy --noconfirm "\$pkg" || true
+fi
+systemctl disable microcode-installer.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/microcode-installer.service "\$0"
+EOF
+            chmod +x "$stage_dir/usr/local/bin/install-microcode-once.sh"
+            cat <<'EOF' > "$stage_dir/etc/systemd/system/microcode-installer.service"
+[Unit]
+Description=One-time Hardware Microcode Installer
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/install-microcode-once.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
+            ln -sf /etc/systemd/system/microcode-installer.service "$stage_dir/etc/systemd/system/multi-user.target.wants/microcode-installer.service"
+        fi
+
+        # Post-Restore Auto-Update Initialization (Distro-Agnostic)
+        if [ "${CONF_AUTO_UPDATE_AFTER_RESTORE:-false}" = "true" ] && [ -d "$stage_dir/etc/systemd/system" ]; then
+            print_msg " -> Scheduling post-restore system auto-update for the next boot..."
+            mkdir -p "$stage_dir/usr/local/bin"
+            local updater_script="$stage_dir/usr/local/bin/post-restore-update-once.sh"
+            local updater_service="$stage_dir/etc/systemd/system/post-restore-update-once.service"
+            cat <<'EOF' > "$updater_script"
+#!/bin/bash
+until ping -c 1 1.1.1.1 >/dev/null 2>&1 || ping -c 1 8.8.8.8 >/dev/null 2>&1; do sleep 5; done
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    dpkg --configure -a || true
+    apt-get update -qq && apt-get upgrade -yqq && apt-get autoremove -yqq || true
+elif command -v dnf >/dev/null 2>&1; then
+    dnf upgrade -y -q || true
+elif command -v zypper >/dev/null 2>&1; then
+    zypper --non-interactive update || true
+fi
+systemctl disable post-restore-update-once.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/post-restore-update-once.service "$0"
+EOF
+            chmod +x "$updater_script"
+            cat <<'EOF' > "$updater_service"
+[Unit]
+Description=One-time Post-Restore System Update
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/post-restore-update-once.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
+            ln -sf /etc/systemd/system/post-restore-update-once.service "$stage_dir/etc/systemd/system/multi-user.target.wants/post-restore-update-once.service"
+        fi
+
+        # Application State & Run-Once Sync Adjustments
+        print_msg " -> Adjusting cluster and maintenance states..."
+        CUR_CLUSTER_STATUS=""
+        if [ -f "$stage_dir/private-backup/var/clusterstatus" ]; then
+            CUR_CLUSTER_STATUS="$(cat "$stage_dir/private-backup/var/clusterstatus")"
+            if [ "$CUR_CLUSTER_STATUS" == "ACTIVE" ]; then echo "PASSIVE" > "$stage_dir/private-backup/var/clusterstatus"; fi
+        fi
+
+        if [ -d "$stage_dir/private-backup/etc" ]; then
+            local current_date
+            current_date=$(date '+%y-%m-%d %H-%M-%S')
+            echo "$current_date" > "$stage_dir/private-backup/etc/int.maintenance.nosync.status"
+            echo "$current_date" > "$stage_dir/private-backup/etc/int.maintenance.status"
+        fi
+
+        if [[ "$CUR_CLUSTER_STATUS" == "ACTIVE" || "$CUR_CLUSTER_STATUS" == "PASSIVE" || "$CUR_CLUSTER_STATUS" == "STANDALONE" ]]; then
+            print_msg " -> Scheduling background remote data sync for next boot..."
+            mkdir -p "$stage_dir/usr/local/bin"
+            cat <<'EOF' > "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
+#!/bin/bash
+until ping -c 1 8.8.8.8 >/dev/null 2>&1; do sleep 5; done
+sleep 30
+if [ -f "/root/bin/int.hetzner" ] && [ -d "/var/qmail/mailnames" ]; then
+    /root/bin/int.hetzner -q sync-mail-back
+    /root/bin/int.mailserver repair full
+fi
+if [ -f "/root/bin/int.hetzner" ] && [ -d "/var/www/vhosts/sidium.docpile.de/apps/no-hosting" ]; then
+    FREE_GB=$(df --output=avail -BG / | tail -1 | tr -dc "0-9")
+    if [ -n "$FREE_GB" ] && [ "$FREE_GB" -gt 400 ]; then
+        /root/bin/int.hetzner -q sync-back-cloud
+        /root/bin/int.webserver fix-perms
+    fi
+fi
+systemctl disable hetzner-sync-once.service >/dev/null 2>&1
+rm -f /etc/systemd/system/hetzner-sync-once.service "$0"
+EOF
+            chmod +x "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
+            cat <<'EOF' > "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
+[Unit]
+Description=One-time Data Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hetzner-sync-once.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
+            ln -sf /etc/systemd/system/hetzner-sync-once.service "$stage_dir/etc/systemd/system/multi-user.target.wants/hetzner-sync-once.service"
+        fi
+
+        # ==============================================================================
+        # THE CHROOT SANDBOX: Firmware, Initramfs & Bootloader Verification
+        # ==============================================================================
+        print_msg "Preparing chroot sandbox for safe bootloader & initramfs verification..."
+        mkdir -p "$stage_dir/dev/pts" "$stage_dir/proc" "$stage_dir/sys" "$stage_dir/run" "$stage_dir/tmp" "$stage_dir/var/tmp"
+        chmod 1777 "$stage_dir/tmp" "$stage_dir/var/tmp" 2>/dev/null || true
+
+        # Self-bind $stage_dir when it is a plain directory so /proc/self/mounts inside chroot
+        # exposes a real '/' root entry (eliminates "cryptsetup: WARNING: Couldn't determine root device")
+        if ! mountpoint -q "$stage_dir" 2>/dev/null; then
+            mount --bind "$stage_dir" "$stage_dir" && stage_self_bound=true
+        fi
+
+        mount --bind /dev "$stage_dir/dev"
+        mount --bind /dev/pts "$stage_dir/dev/pts"
+        mount --bind /proc "$stage_dir/proc"
+        mount --bind /sys "$stage_dir/sys"
+        mount --bind /run "$stage_dir/run"
+
+        if [ ! -L "$stage_dir/etc/mtab" ]; then
+            ln -sf /proc/self/mounts "$stage_dir/etc/mtab" 2>/dev/null || true
+        fi
+
+        # Smoke-test chroot execution before touching anything destructive
+        chroot "$stage_dir" /bin/sh -c 'true' || die "Chroot smoke test failed! Archive userspace cannot execute on this kernel/architecture."
+
+        # Check ext4 feature compatibility vs staged GRUB version (e.g. Ubuntu 20.04/22.04 on 26.04)
+        check_ext4_grub_compat "$stage_dir"
+
+        if [ -e "$stage_dir/etc/resolv.conf" ] || [ -L "$stage_dir/etc/resolv.conf" ]; then
+            mv "$stage_dir/etc/resolv.conf" "$stage_dir/etc/resolv.conf.borgbak"
+        fi
+        cp /etc/resolv.conf "$stage_dir/etc/resolv.conf" 2>/dev/null || true
+
+        # PRE-SYNC: Dedicated /boot Partition Mapping (only in live mode; dry-run stays read-only on live /boot)
+        if [ "$dry_run" = false ] && mountpoint -q /boot; then
+            print_msg "[Chroot] Dedicated /boot partition detected. Pre-syncing to resolve GRUB paths..."
+            mkdir -p "$stage_dir/.live_boot_backup"
+            rsync -aAX --exclude="efi" --exclude="lost+found" /boot/ "$stage_dir/.live_boot_backup/" \
+                || die "Failed to snapshot live /boot before pre-sync. Aborting safely."
+            live_boot_presynced=true
+            mv "$stage_dir/boot" "$stage_dir/boot_extracted"
+            mkdir -p "$stage_dir/boot"
+            mount --bind /boot "$stage_dir/boot"
+
+            # Sync extracted kernels into the physical partition early, protecting EFI/lost+found
+            rsync -aAX --exclude="efi" --exclude="lost+found" --delete "$stage_dir/boot_extracted/" "$stage_dir/boot/" \
+                || die "Failed to pre-sync extracted /boot into dedicated /boot partition."
+
+            # Prevent final rsync from wiping the physical boot partition or copying the temp folder
+            EXTRA_LIVE_PROTECT_PATHS+=("/boot" "/boot_extracted" "/.live_boot_backup")
+        fi
+
+        local grub_success=false
+        if [ -d "/sys/firmware/efi" ]; then
+            print_msg "[Chroot] Target is UEFI. Rebuilding initramfs & bootloader configuration..."
+            mkdir -p "$stage_dir/boot/efi"
+            if [ "$dry_run" = false ]; then
+                mount --bind /boot/efi "$stage_dir/boot/efi" 2>/dev/null \
+                    || { [ -n "$live_efi_uuid" ] && mount "/dev/disk/by-uuid/$live_efi_uuid" "$stage_dir/boot/efi" 2>/dev/null; } \
+                    || true
+            fi
+            if rebuild_initramfs_and_grub_in_chroot "$stage_dir"; then
+                grub_success=true
+            fi
+            mountpoint -q "$stage_dir/boot/efi" 2>/dev/null && { umount "$stage_dir/boot/efi" || true; }
         else
-            awk '(!/^#/ && $3 == "swap" && $1 !~ /^\//) { print "# DISABLED (No live swap part found): " $0; next } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
+            print_msg "[Chroot] Target is BIOS. Rebuilding initramfs & bootloader configuration..."
+            if rebuild_initramfs_and_grub_in_chroot "$stage_dir"; then
+                grub_success=true
+            fi
         fi
 
-        # Recreate Excluded Swap Files
-        local swap_file
-        swap_file=$(awk '(!/^#/ && $3 == "swap" && $1 ~ /^\//) {print $1}' "$stage_dir/etc/fstab" | head -n1)
-        if [ -z "$swap_file" ]; then
-            swap_file="/swapfile"
-            echo "$swap_file none swap sw 0 0" >> "$stage_dir/etc/fstab"
+        print_msg "Tearing down chroot sandbox..."
+        mountpoint -q "$stage_dir/boot" 2>/dev/null && { umount "$stage_dir/boot" || true; }
+        rm -f "$stage_dir/etc/resolv.conf"
+        if [ -e "$stage_dir/etc/resolv.conf.borgbak" ] || [ -L "$stage_dir/etc/resolv.conf.borgbak" ]; then
+            mv "$stage_dir/etc/resolv.conf.borgbak" "$stage_dir/etc/resolv.conf"
         fi
-        if [ ! -f "$stage_dir$swap_file" ]; then
-            print_msg " -> Provisioning permanent 1GB swap file ($swap_file)..."
-            fallocate -l 1G "$stage_dir$swap_file" 2>/dev/null || dd if=/dev/zero of="$stage_dir$swap_file" bs=1M count=1024 status=none
-            chmod 600 "$stage_dir$swap_file"
-            mkswap "$stage_dir$swap_file" >/dev/null 2>&1 || true
+        umount "$stage_dir/run" 2>/dev/null || umount -l "$stage_dir/run" 2>/dev/null || true
+        umount "$stage_dir/sys" 2>/dev/null || umount -l "$stage_dir/sys" 2>/dev/null || true
+        umount "$stage_dir/proc" 2>/dev/null || umount -l "$stage_dir/proc" 2>/dev/null || true
+        umount "$stage_dir/dev/pts" 2>/dev/null || umount -l "$stage_dir/dev/pts" 2>/dev/null || true
+        umount "$stage_dir/dev" 2>/dev/null || umount -l "$stage_dir/dev" 2>/dev/null || true
+        if [ "$stage_self_bound" = true ] && mountpoint -q "$stage_dir" 2>/dev/null; then
+            umount "$stage_dir" 2>/dev/null || umount -l "$stage_dir" 2>/dev/null || true
+            stage_self_bound=false
         fi
-        
-        # Add nofail to secondary non-critical mounts to prevent boot hangs if auxiliary drives are missing
-        awk '(!/^#/ && $2 != "/" && $2 !~ /^\/boot/ && $3 != "swap") { if ($4 !~ /nofail/) $4=$4",nofail" } 1' "$stage_dir/etc/fstab" > "$stage_dir/etc/fstab.tmp" && mv "$stage_dir/etc/fstab.tmp" "$stage_dir/etc/fstab"
-    fi
 
-    # 2. Netplan Patching
-    local target_np=$(find "$stage_dir/etc/netplan" -type f -name "*.yaml" | head -n 1)
-    if [ -n "$target_np" ] && [ -n "$live_ip_cidr" ]; then
-        local old_gw=$(awk '/to: (0\.0\.0\.0\/0|default)/ {getline; print $2}' "$target_np" | tr -d '"'\''')
-        local old_ip_cidr=$(grep -E '^\s*- [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$target_np" | head -n1 | awk '{print $2}')
-        local old_ip="${old_ip_cidr%/*}"
-
-        if [ -n "$old_ip_cidr" ]; then
-            sed -i -E "s|\\b${old_ip_cidr}\\b|${live_ip_cidr}|g" "$target_np"
-            sed -i -E "s|\\b${old_ip}\\b|${live_ip}|g" "$target_np"
+        if [ "$grub_success" = false ]; then
+            print_msg "CRITICAL ERROR: Initramfs or bootloader compilation failed inside the staging area."
+            echo "Because this failed BEFORE the Rsync phase, your live system is untouched."
+            die "Aborting kamikaze restore to prevent bricking the server."
         fi
-        if [ -n "$old_gw" ] && [ -n "$live_gw" ]; then
-            sed -i -E "s|\\b${old_gw}\\b|${live_gw}|g" "$target_np"
+
+        # If host GRUB 2.12+ is required for live ext4 compatibility, install it BEFORE rsync
+        # overwrites host binaries, and protect its modules/EFI directory from rsync --delete.
+        if [ "$USE_HOST_GRUB_INSTALL" = true ]; then
+            if [ "$dry_run" = false ]; then
+                print_msg "[Self-Heal] Installing host GRUB 2.12+ binaries/modules BEFORE live swap..."
+                install_live_bootloader "modules-only" || die "Pre-swap host GRUB installation failed. Live system untouched."
+            fi
+            EXTRA_LIVE_PROTECT_PATHS+=(
+                "/boot/grub/i386-pc" "/boot/grub/x86_64-efi" "/boot/grub/arm64-efi"
+                "/boot/grub2/i386-pc" "/boot/grub2/x86_64-efi" "/boot/grub2/arm64-efi"
+                "/boot/efi"
+            )
         fi
-        sed -i -E "s|addresses: \[[0-9\., ]+\]|addresses: [${live_dns}, 8.8.8.8, 1.1.1.1]|g" "$target_np"
-        
-        if [ -n "$live_mac1" ] && [ -n "$live_iface" ]; then
-            awk -v iface="^[[:space:]]*${live_iface}:" -v mac="${live_mac1}" '$0 ~ iface { m=1 } m && /macaddress:/ { sub(/macaddress:.*/, "macaddress: " mac); m=0 } 1' "$target_np" > "${target_np}.tmp" && mv "${target_np}.tmp" "$target_np"
+
+        # Rebuild final rsync filter file with all runtime protection rules included
+        build_restore_exclusions "$stage_dir" "$rsync_filter_file"
+        [ -s "$rsync_filter_file" ] || die "Rsync exclusion filter file is missing or empty! Aborting before live overwrite."
+
+        print_msg "Active rsync protection rules ($rsync_filter_file):"
+        cat "$rsync_filter_file"
+
+        # ==============================================================================
+        # DRY-RUN EXIT POINT (100% NON-DESTRUCTIVE VERIFICATION)
+        # ==============================================================================
+        if [ "$dry_run" = true ]; then
+            print_msg "[DRY-RUN] Simulating live Rsync swap (first 200 changes shown)..."
+            rsync -aAXSH --numeric-ids --delete --dry-run --itemize-changes \
+                --filter="merge $rsync_filter_file" \
+                "$stage_dir/" / | head -n 200 || true
+
+            touch "$stage_dir/.borg_stage_marker"
+            echo "$stage_dir" >> "/var/tmp/borg_stage_dirs.list"
+            print_msg "[DRY-RUN] Completed safely. Live OS was NOT modified."
+            echo "Staged & healed filesystem left at '$stage_dir' for inspection."
+            echo "Run '$0 clean-stage' to remove it when done."
+            exit 0
         fi
-        if [ -n "$live_mac2" ] && [ -n "$live_iface_sec" ]; then
-            awk -v iface="^[[:space:]]*${live_iface_sec}:" -v mac="${live_mac2}" '$0 ~ iface { m=1 } m && /macaddress:/ { sub(/macaddress:.*/, "macaddress: " mac); m=0 } 1' "$target_np" > "${target_np}.tmp" && mv "${target_np}.tmp" "$target_np"
-        fi
-    fi
-    
-    # ==============================================================================
-    # AUTOMATED SERVICE IP REMAPPING (Smart Identity Migration)
-    # ==============================================================================
-    OLD_IP=$(grep -h -oE "\b([0-9]{1,3}\.){3}[0-9]{1,3}\b" "$stage_dir/etc/netplan/"* | head -n1)
-    if [ -n "$OLD_IP" ] && [ "$OLD_IP" != "$live_ip" ]; then
-        print_msg "Identity detected: Old IP $OLD_IP found in backup. Remapping to new Live IP $live_ip..."
-        
-        # Scoped replacement: Only touch critical configuration paths to avoid corrupting binaries or system noise
-        # This keeps cluster aliases intact while updating primary binds.
-        find "$stage_dir/etc/" -type f \( \
-            -path "*/postfix/*" -o \
-            -path "*/dovecot/*" -o \
-            -path "*/apache2/*" -o \
-            -path "*/nginx/*" -o \
-            -path "*/bind/*" -o \
-            -path "*/var/www/vhosts/*" -o \
-            -path "*/var/www/clients/*" -o \
-            -path "*/usr/local/psa/admin/conf/*" -o \
-            -path "*/hosts" \
-        \) -exec sed -i "s/\b$OLD_IP\b/$live_ip/g" {} +
-        
-        print_msg " -> Service configuration successfully remapped."
-    fi
-    
-    # ==============================================================================
-    # DATABASE DUMP IP PATCHING (SQL/Text-based only)
-    # ==============================================================================
-    # We scan the staging area for .sql files (standard backups) and patch them.
-    # This safely updates Plesk/ISPConfig databases before they are imported.
-    if [ -n "$OLD_IP" ] && [ "$OLD_IP" != "$live_ip" ]; then
-        print_msg "Searching for SQL database dumps to patch..."
-        find "$stage_dir" -type f -name "*.sql" -exec sed -i "s/\b$OLD_IP\b/$live_ip/g" {} +  
-        print_msg " -> SQL Database dumps patched successfully."
-    fi
 
-    # 3. Hardware / Cloud-Init Cleanup
-    touch "$stage_dir/etc/cloud/cloud-init.disabled" 2>/dev/null || true
-    rm -rf "$stage_dir/var/lib/cloud/"* 2>/dev/null || true
-    rm -f "$stage_dir/etc/udev/rules.d/70-persistent-net.rules" 2>/dev/null || true
-    rm -f "$stage_dir/etc/udev/rules.d/80-net-setup-link.rules" 2>/dev/null || true
+        # ==============================================================================
+        # LIVE OVERWRITE & KAMIKAZE REBOOT
+        # ==============================================================================
+        print_msg "Stopping active daemons to release file locks..."
 
-    # 4. CPU Microcode Alignment
-    local cpu_vendor=$(grep -m 1 'vendor_id' /proc/cpuinfo | awk '{print $3}')
-    local target_microcode=""
-    if [ "$cpu_vendor" = "GenuineIntel" ]; then
-        target_microcode="intel-microcode"
-    elif [ "$cpu_vendor" = "AuthenticAMD" ]; then
-        target_microcode="amd64-microcode"
-    fi
-    if [ -n "$target_microcode" ]; then
-        print_msg " -> Scheduling $target_microcode auto-install on next boot..."
-        echo '#!/bin/bash' > "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo '# Wait for DNS and basic routing to initialize' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'until ping -c 1 archive.ubuntu.com >/dev/null 2>&1; do sleep 5; done' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'export DEBIAN_FRONTEND=noninteractive' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'apt-get update -qq' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo "apt-get install -yqq $target_microcode" >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'systemctl disable microcode-installer.service >/dev/null 2>&1' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'rm -f /etc/systemd/system/microcode-installer.service' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        echo 'rm -f "$0"' >> "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        chmod +x "$stage_dir/usr/local/bin/install-microcode-once.sh"
-        
-        echo '[Unit]' > "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'Description=One-time Hardware Microcode Installer' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'After=network-online.target systemd-resolved.service' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'Wants=network-online.target' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo '' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo '[Service]' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'Type=simple' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'ExecStart=/usr/local/bin/install-microcode-once.sh' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo '' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo '[Install]' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        echo 'WantedBy=multi-user.target' >> "$stage_dir/etc/systemd/system/microcode-installer.service"
-        mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
-        ln -sf /etc/systemd/system/microcode-installer.service "$stage_dir/etc/systemd/system/multi-user.target.wants/microcode-installer.service"
-    fi
-
-    # 4.5 Post-Restore Auto-Update Initialization
-    if [ "${CONF_AUTO_UPDATE_AFTER_RESTORE:-false}" = "true" ]; then
-        print_msg " -> Scheduling post-restore system auto-update for the next boot..."
-        
-        local updater_script="$stage_dir/usr/local/bin/post-restore-update-once.sh"
-        local updater_service="$stage_dir/etc/systemd/system/post-restore-update-once.service"
-        
-        echo '#!/bin/bash' > "$updater_script"
-        echo '# Wait for DNS and basic routing to initialize' >> "$updater_script"
-        echo 'until ping -c 1 archive.ubuntu.com >/dev/null 2>&1; do sleep 5; done' >> "$updater_script"
-        echo 'export DEBIAN_FRONTEND=noninteractive' >> "$updater_script"
-        echo 'dpkg --configure -a' >> "$updater_script" # Safety net for interrupted dpkg states
-        echo 'apt-get update -qq' >> "$updater_script"
-        echo 'apt-get upgrade -yqq' >> "$updater_script"
-        echo 'apt-get autoremove -yqq' >> "$updater_script"
-        echo '# Self-destruct sequence' >> "$updater_script"
-        echo 'systemctl disable post-restore-update-once.service >/dev/null 2>&1' >> "$updater_script"
-        echo 'rm -f /etc/systemd/system/post-restore-update-once.service' >> "$updater_script"
-        echo 'rm -f "$0"' >> "$updater_script"
-        chmod +x "$updater_script"
-        
-        echo '[Unit]' > "$updater_service"
-        echo 'Description=One-time Post-Restore System Update' >> "$updater_service"
-        echo 'After=network-online.target systemd-resolved.service' >> "$updater_service"
-        echo 'Wants=network-online.target' >> "$updater_service"
-        echo '' >> "$updater_service"
-        echo '[Service]' >> "$updater_service"
-        echo 'Type=simple' >> "$updater_service"
-        echo 'ExecStart=/usr/local/bin/post-restore-update-once.sh' >> "$updater_service"
-        echo '' >> "$updater_service"
-        echo '[Install]' >> "$updater_service"
-        echo 'WantedBy=multi-user.target' >> "$updater_service"
-        
-        mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
-        ln -sf /etc/systemd/system/post-restore-update-once.service "$stage_dir/etc/systemd/system/multi-user.target.wants/post-restore-update-once.service"
-    fi
-
-    # 5. Application State & Run-Once Sync Adjustments
-    print_msg " -> Adjusting cluster and maintenance states..."
-    CUR_CLUSTER_STATUS=""
-    if [ -f "$stage_dir/private-backup/var/clusterstatus" ] ; then 
-        CUR_CLUSTER_STATUS="$(cat "$stage_dir/private-backup/var/clusterstatus")" 
-        if [ "$CUR_CLUSTER_STATUS" == "ACTIVE" ] ; then echo "PASSIVE" > "$stage_dir/private-backup/var/clusterstatus" ; fi
-    fi
-    
-    if [ -d "$stage_dir/private-backup/etc" ]; then
-        local current_date=$(date '+%y-%m-%d %H-%M-%S')
-        echo "$current_date" > "$stage_dir/private-backup/etc/int.maintenance.nosync.status"
-        echo "$current_date" > "$stage_dir/private-backup/etc/int.maintenance.status"
-    fi
- 
-    if [[ "$CUR_CLUSTER_STATUS" == "ACTIVE" ||  "$CUR_CLUSTER_STATUS" == "PASSIVE" ||  "$CUR_CLUSTER_STATUS" == "STANDALONE" ]] ; then
-        print_msg " -> Scheduling background remote data sync for next boot..."
-        echo '#!/bin/bash' > "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '# Wait for DNS and basic routing to initialize' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'until ping -c 1 8.8.8.8 >/dev/null 2>&1; do sleep 5; done' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'sleep 30' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'if [ -f "/root/bin/int.hetzner" ] && [ -d "/var/qmail/mailnames" ]; then' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '    /root/bin/int.hetzner -q sync-mail-back' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '    /root/bin/int.mailserver repair full' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'fi' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'if [ -f "/root/bin/int.hetzner" ] && [ -d "/var/www/vhosts/sidium.docpile.de/apps/no-hosting" ]; then' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '    FREE_GB=$(df --output=avail -BG / | tail -1 | tr -dc "0-9")' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '    if [ -n "$FREE_GB" ] && [ "$FREE_GB" -gt 400 ]; then' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '        /root/bin/int.hetzner -q sync-back-cloud' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '        /root/bin/int.webserver fix-perms' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo '    fi' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'fi' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'systemctl disable hetzner-sync-once.service >/dev/null 2>&1' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'rm -f /etc/systemd/system/hetzner-sync-once.service' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        echo 'rm -f "$0"' >> "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        chmod +x "$stage_dir/usr/local/bin/hetzner-sync-once.sh"
-        
-        echo '[Unit]' > "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'Description=One-time Data Sync' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'After=network-online.target' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'Wants=network-online.target' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo '' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo '[Service]' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'Type=simple' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'ExecStart=/usr/local/bin/hetzner-sync-once.sh' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo '' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo '[Install]' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        echo 'WantedBy=multi-user.target' >> "$stage_dir/etc/systemd/system/hetzner-sync-once.service"
-        mkdir -p "$stage_dir/etc/systemd/system/multi-user.target.wants"
-        ln -sf /etc/systemd/system/hetzner-sync-once.service "$stage_dir/etc/systemd/system/multi-user.target.wants/hetzner-sync-once.service"
-    fi
-
-    # ==============================================================================
-    # THE CHROOT SANDBOX: Firmware, Initramfs & GRUB Adjustments
-    # ==============================================================================
-    print_msg "Preparing chroot sandbox for safe bootloader update..."
-
-    mount --bind /dev "$stage_dir/dev"
-    mount --bind /dev/pts "$stage_dir/dev/pts"
-    mount --bind /proc "$stage_dir/proc"
-    mount --bind /sys "$stage_dir/sys"
-    mount --bind /run "$stage_dir/run"
-
-    if [ -e "$stage_dir/etc/resolv.conf" ] || [ -L "$stage_dir/etc/resolv.conf" ]; then
-        mv "$stage_dir/etc/resolv.conf" "$stage_dir/etc/resolv.conf.borgbak"
-    fi
-    cp /etc/resolv.conf "$stage_dir/etc/resolv.conf"
-
-    # ==============================================================================
-    # PRE-SYNC: Dedicated /boot Partition Mapping
-    # ==============================================================================
-    if mountpoint -q /boot; then
-        print_msg "[Chroot] Dedicated /boot partition detected. Pre-syncing to resolve GRUB paths..."
-        mv "$stage_dir/boot" "$stage_dir/boot_extracted"
-        mkdir -p "$stage_dir/boot"
-        
-        mount --bind /boot "$stage_dir/boot"
-        
-        # Sync extracted kernels into the physical partition early, protecting EFI/lost+found
-        rsync -aAX --exclude="efi" --exclude="lost+found" --delete "$stage_dir/boot_extracted/" "$stage_dir/boot/"
-        
-        # Prevent final rsync from wiping the physical boot partition or copying the temp folder
-        CONF_EXCLUDES+=("--exclude=/boot/*" "--exclude=/boot_extracted")
-    fi
-
-    local grub_success=false
-
-    if [ -d "/sys/firmware/efi" ]; then
-        print_msg "[Chroot] Target is UEFI. Updating Bootloader configuration..."
-        mkdir -p "$stage_dir/boot/efi"
-        mount --bind /boot/efi "$stage_dir/boot/efi" 2>/dev/null || mount /dev/disk/by-uuid/$live_efi_uuid "$stage_dir/boot/efi"
-        
-        if chroot "$stage_dir" /bin/bash -c "update-initramfs -u -k all && update-grub"; then
-            grub_success=true
-        fi
-        umount "$stage_dir/boot/efi" || true
-    else
-        print_msg "[Chroot] Target is BIOS. Updating Bootloader configuration..."
-        if chroot "$stage_dir" /bin/bash -c "update-initramfs -u -k all && update-grub"; then
-            grub_success=true
-        fi
-    fi
-
-    print_msg "Tearing down chroot sandbox..."
-    if mountpoint -q "$stage_dir/boot"; then
-        umount "$stage_dir/boot" || true
-    fi
-    rm -f "$stage_dir/etc/resolv.conf"
-    if [ -e "$stage_dir/etc/resolv.conf.borgbak" ] || [ -L "$stage_dir/etc/resolv.conf.borgbak" ]; then
-        mv "$stage_dir/etc/resolv.conf.borgbak" "$stage_dir/etc/resolv.conf"
-    fi
-
-    umount "$stage_dir/run"
-    umount "$stage_dir/sys"
-    umount "$stage_dir/proc"
-    umount "$stage_dir/dev/pts"
-    umount "$stage_dir/dev"
-
-    if [ "$grub_success" = false ]; then
-        print_msg "CRITICAL ERROR: Bootloader compilation failed inside the staging area."
-        echo "Because we caught this BEFORE the Rsync phase, your live system is completely untouched."
-        echo "Please check the staging area or logs to determine why update-grub failed."
-        die "Aborting kamikaze restore to prevent bricking the server."
-    fi
-
-    # ==============================================================================
-    # LIVE OVERWRITE & KAMIKAZE REBOOT
-    # ==============================================================================
-
-    print_msg "Stopping active daemons to release file locks..."
-    local keep_alive_regex='(ssh|sshd|systemd|network|NetworkManager|dbus|chrony|systemd-journald|polkit)'
-
-    # Stop active sockets first to prevent socket-activation from respawning daemons mid-restore
-    local sockets_to_stop=$(systemctl list-units --type=socket --state=active --no-legend | awk '{print $1}' | grep -vE "$keep_alive_regex" || true)
-    if [ -n "$sockets_to_stop" ]; then
-        for sock in $sockets_to_stop; do
-            systemctl stop  --no-block  "$sock" 2>/dev/null || true
+        # 1. Gracefully stop container/VM/snap runtimes FIRST so they cleanly unmount overlayfs/loop mounts
+        local rt_unit
+        for rt_unit in docker.socket docker.service containerd.service podman.socket podman.service \
+                       kubelet.service lxc.service lxd.service incus.service snapd.socket snapd.service; do
+            if systemctl is-active --quiet "$rt_unit" 2>/dev/null; then
+                echo " -> Gracefully stopping $rt_unit..."
+                timeout 20 systemctl stop "$rt_unit" 2>/dev/null || true
+            fi
         done
-    fi
-
-    local services_to_stop=$(systemctl list-units --type=service --state=running --no-legend | awk '{print $1}' | grep -vE "$keep_alive_regex" || true)
-    if [ -n "$services_to_stop" ]; then
-        for svc in $services_to_stop; do
-            systemctl kill --kill-who=all -s SIGKILL "$svc" 2>/dev/null || systemctl stop "$svc" 2>/dev/null || true
+        for rt_unit in $(systemctl list-units --type=scope --state=active --no-legend 2>/dev/null | awk '$1 ~ /^(docker|containerd|libpod|crio)-/ {print $1}' || true); do
+            systemctl stop --no-block "$rt_unit" 2>/dev/null || true
         done
-    fi
 
-    print_msg "Dropping old filesystem locks (Quotas & Immutable flags)..."
-    # 1. Turn off live kernel quota tracking
-    quotaoff -a 2>/dev/null || true
-    # 2. Unlock root quota files
-    chattr -i -a /quota.user /quota.group 2>/dev/null || true
-    # 3. Preemptively unlock ISPConfig client directories on the live root (if they exist from a previous attempt)
-    if [ -d "/var/www/clients" ]; then
-        chattr -R -i -a /var/www/clients 2>/dev/null || true
-    fi
-    
-    print_msg "Unmounting application bind mounts to prevent rsync Device Busy errors..."
-    # Lazy unmount any active bind mounts in web hosting directories (ISPConfig/Plesk)
-    if [ -d "/var/www/clients" ] || [ -d "/var/www/vhosts" ]; then
-        awk '{print $2}' /proc/mounts | grep -E '^/var/www/(clients|vhosts)/' | sort -r | while read -r mnt; do
-            umount -l "$mnt" 2>/dev/null || true
-        done
-    fi
-    
-    print_msg "Executing live filesystem swap via Rsync, be patient..."
-    rsync -aAXSH --numeric-ids --delete \
-        "${CONF_EXCLUDES[@]:-}" \
-        "$stage_dir/" /
+        local keep_alive_regex='(ssh|sshd|systemd|network|NetworkManager|dbus|chrony|polkit|lvm2|dm-event|mdmonitor|multipathd|iscsi|udev|getty|user@)'
 
-    local rsync_exit=$?
-    if [ $rsync_exit -ne 0 ]; then
-        send_ntfy_warning "LIVE RESTORE WARNING: Rsync filesystem swap completed with exit code $rsync_exit. The system may be in an inconsistent state."
-    fi
-
-    # ==============================================================================
-    # MANDATORY POST-SYNC BOOT REPAIR
-    # ==============================================================================
-    print_msg "Sync complete. Reinstalling GRUB on live filesystem (Detecting Firmware)..."
-    local root_disk
-    root_disk=$(lsblk -no pkname "$(findmnt -n -o SOURCE /)" | head -n1)
-
-    if [ -z "$root_disk" ]; then
-        local root_part=$(findmnt -n -o SOURCE /)
-        root_disk=$(echo "$root_part" | sed -r 's/p?[0-9]+$//' | sed 's|^/dev/||')
-    fi
-
-    local live_grub_success=false
-    if [ -d "/sys/firmware/efi" ]; then
-        print_msg "UEFI boot detected. Installing GRUB for x86_64-efi..."
-        if ! mountpoint -q /boot/efi; then
-            mount /boot/efi || echo "[WARNING] Failed to mount /boot/efi."
+        local sockets_to_stop
+        sockets_to_stop=$(systemctl list-units --type=socket --state=active --no-legend 2>/dev/null | awk '{print $1}' | grep -vE "$keep_alive_regex" || true)
+        if [ -n "$sockets_to_stop" ]; then
+            local sock
+            for sock in $sockets_to_stop; do
+                systemctl stop --no-block "$sock" 2>/dev/null || true
+            done
         fi
-        if grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=GRUB --removable --recheck && update-grub; then
-            live_grub_success=true
+
+        local services_to_stop
+        services_to_stop=$(systemctl list-units --type=service --state=running --no-legend 2>/dev/null | awk '{print $1}' | grep -vE "$keep_alive_regex" || true)
+        if [ -n "$services_to_stop" ]; then
+            local svc
+            for svc in $services_to_stop; do
+                systemctl kill --kill-who=all -s SIGKILL "$svc" 2>/dev/null || systemctl stop "$svc" 2>/dev/null || true
+            done
         fi
-    else
-        print_msg "Legacy BIOS detected. Installing GRUB to MBR of /dev/$root_disk..."
-        if [ -n "$root_disk" ]; then
-            if grub-install "/dev/$root_disk" --target=i386-pc --recheck && update-grub; then
+
+        print_msg "Dropping old filesystem locks (Quotas & Immutable flags, skipping excluded paths)..."
+        quotaoff -a 2>/dev/null || true
+        if ! is_live_path_excluded "/quota.user"; then chattr -i -a /quota.user 2>/dev/null || true; fi
+        if ! is_live_path_excluded "/quota.group"; then chattr -i -a /quota.group 2>/dev/null || true; fi
+
+        if [ -d "/var/www/clients" ] && ! is_live_path_excluded "/var/www/clients"; then
+            local -a find_prune_args=()
+            local ex
+            for ex in "${LIVE_EXCLUDED_PATHS[@]+"${LIVE_EXCLUDED_PATHS[@]}"}"; do
+                if [[ "$ex" == "/var/www/clients/"* ]]; then
+                    find_prune_args+=(-path "$ex" -prune -o)
+                fi
+            done
+            find /var/www/clients "${find_prune_args[@]+"${find_prune_args[@]}"}" -exec chattr -i -a {} + 2>/dev/null || true
+        fi
+
+        print_msg "Unmounting container overlayfs, runtime, and application mounts (skipping excluded paths)..."
+        local mnt
+        while IFS= read -r mnt; do
+            [ -z "$mnt" ] && continue
+            if is_live_path_excluded "$mnt"; then
+                echo " -> Preserving excluded mountpoint: $mnt"
+                continue
+            fi
+            echo " -> Unmounting: $mnt"
+            umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+        done < <(
+            awk '
+                $2 != "/" && $2 != "/boot" && $2 != "/boot/efi" && $2 !~ /^\/(dev|proc|sys|run|tmp)(\/|$)/ {
+                    if ($3 ~ /^(overlay|overlayfs|nsfs|fuse\..*)$/ ||
+                        $2 ~ /^\/(var\/lib\/(docker|containerd|containers|kubelet|lxc|lxd|incus)|var\/www\/(clients|vhosts)|snap)\//) {
+                        print $2
+                    }
+                }
+            ' /proc/mounts 2>/dev/null | sort -ru
+        )
+
+        # Safety net: if any overlayfs mount refused unmount, protect it from rsync to prevent ESTALE (116)
+        local stuck_mnt
+        while IFS= read -r stuck_mnt; do
+            [ -z "$stuck_mnt" ] && continue
+            if ! is_live_path_excluded "$stuck_mnt"; then
+                echo " -> [WARNING] Mount still active ($stuck_mnt); adding to rsync protection to avoid ESTALE."
+                EXTRA_LIVE_PROTECT_PATHS+=("$stuck_mnt")
+            fi
+        done < <(awk '$3 ~ /^(overlay|overlayfs)$/ && $2 != "/" {print $2}' /proc/mounts 2>/dev/null | sort -u)
+        if [ "${#EXTRA_LIVE_PROTECT_PATHS[@]}" -gt 0 ]; then
+            build_restore_exclusions "$stage_dir" "$rsync_filter_file"
+        fi
+
+        live_swap_started=true
+
+        local -a extra_rsync_flags=()
+        if [ "$NEED_TWO_PHASE_USR_SYNC" = true ]; then
+            print_msg "[Self-Heal] Phase 1/2: Pre-syncing /usr before usrmerge symlink swap..."
+            rsync -aAXSH --numeric-ids \
+                --filter="merge $rsync_filter_file" \
+                --include='/usr' --include='/usr/***' --exclude='*' \
+                "$stage_dir/" / || true
+            extra_rsync_flags+=(--force)
+        fi
+
+        print_msg "Executing live filesystem swap via Rsync, be patient..."
+        rsync -aAXSH --numeric-ids --delete \
+            "${extra_rsync_flags[@]+"${extra_rsync_flags[@]}"}" \
+            --filter="merge $rsync_filter_file" \
+            "$stage_dir/" /
+
+        local rsync_exit=$?
+        if [ $rsync_exit -ne 0 ] && [ $rsync_exit -ne 24 ]; then
+            echo -e "\n[WARNING] Rsync filesystem swap exited with code $rsync_exit. Check errors above." >&2
+            send_ntfy_warning "LIVE RESTORE WARNING: Rsync filesystem swap completed with exit code $rsync_exit. The system may be in an inconsistent state."
+        fi
+
+        # Provision deferred excluded swapfile directly on live / if missing
+        if [ -n "${NEED_LIVE_SWAPFILE:-}" ] && [ ! -f "$NEED_LIVE_SWAPFILE" ]; then
+            print_msg "Provisioning deferred 1GB swap file directly on live disk ($NEED_LIVE_SWAPFILE)..."
+            : > "$NEED_LIVE_SWAPFILE"
+            chattr +C "$NEED_LIVE_SWAPFILE" 2>/dev/null || true
+            dd if=/dev/zero of="$NEED_LIVE_SWAPFILE" bs=1M count=1024 status=none
+            chmod 600 "$NEED_LIVE_SWAPFILE"
+            mkswap "$NEED_LIVE_SWAPFILE" >/dev/null 2>&1 || true
+        fi
+
+        # ==============================================================================
+        # MANDATORY POST-SYNC BOOT REPAIR
+        # ==============================================================================
+        print_msg "Sync complete. Finalizing live bootloader..."
+        local live_grub_success=false
+        if [ "$USE_HOST_GRUB_INSTALL" = true ]; then
+            # Host GRUB 2.12+ modules/MBR/EFI are already installed & protected; regenerate grub.cfg only
+            if install_live_bootloader "cfg-only"; then
+                live_grub_success=true
+            fi
+        else
+            if install_live_bootloader "full"; then
                 live_grub_success=true
             fi
         fi
-    fi
 
-    if [ "$live_grub_success" = false ]; then
-        print_msg "CRITICAL ERROR: Bootloader installation failed after Rsync."
-        echo "DO NOT REBOOT. You are currently in a volatile state and the system will NOT boot."
-        echo "Please manually run 'grub-install /dev/sdX' and 'update-grub' right now."
-        die "Aborting kamikaze reboot to prevent bricking the server."
-    fi
+        if [ "$live_grub_success" = false ]; then
+            if self_heal_live_bootloader "$live_efi_uuid" "$USE_HOST_GRUB_INSTALL"; then
+                live_grub_success=true
+            fi
+        fi
 
-    print_msg "Purging volatile staging area to reclaim disk space..."
-    if [ -d "$stage_dir" ]; then
-        chattr -R -i -a "$stage_dir" 2>/dev/null || true
-    fi
-    rm -rf "${stage_dir:?}"
+        if [ "$live_grub_success" = false ]; then
+            mkdir -p /var/log/borg_kamikaze
+            local failed_log="/var/log/borg_kamikaze/restore_FAILED_$(date +%Y%m%d_%H%M%S).log"
+            cp "$log_file" "$failed_log" 2>/dev/null || true
+            sync
 
-    print_msg "Restore finished. Initiating forced kernel reboot..."
+            print_msg "CRITICAL ERROR: Bootloader installation failed after Rsync (including automated self-heal)."
+            print_bootloader_recovery_guide "$stage_dir" "$live_efi_uuid" "$failed_log"
+            die "Aborting kamikaze reboot to prevent bricking the server. Follow the recovery steps above before rebooting."
+        fi
 
-    echo "Saving execution log to persistent storage before boot..."
-    mkdir -p /var/log/borg_kamikaze
-    cp "$log_file" "/var/log/borg_kamikaze/restore_$(date +%Y%m%d_%H%M%S).log"
-    sync
+        print_msg "Purging volatile staging area to reclaim disk space..."
+        if [ -d "$stage_dir" ]; then
+            chattr -R -i -a "$stage_dir" 2>/dev/null || true
+            rm -rf "${stage_dir:?}"
+        fi
 
-    echo "Clearing disk cache (and waiting to settle)..."
-    sync; sync; sync
-    echo 1 > /proc/sys/kernel/sysrq
-    echo s > /proc/sysrq-trigger
-    sleep 3
+        if [ "$no_reboot" = true ]; then
+            print_msg "Restore finished (--no-reboot specified). Inspect the system and reboot manually via SysRq when ready."
+            mkdir -p /var/log/borg_kamikaze
+            cp "$log_file" "/var/log/borg_kamikaze/restore_$(date +%Y%m%d_%H%M%S).log"
+            sync
+            exit 0
+        fi
 
-    echo "Remounting filesystems as read-only..."
-    echo "Good-bye. Hopefully see you after reboot!"
+        print_msg "Restore finished. Initiating forced kernel reboot..."
+        echo "Saving execution log to persistent storage..."
+        mkdir -p /var/log/borg_kamikaze
+        cp "$log_file" "/var/log/borg_kamikaze/restore_$(date +%Y%m%d_%H%M%S).log"
+        sync
+        echo "Clearing disk cache (and waiting to settle)..."
+        sync; sync; sync
+        echo 1 > /proc/sys/kernel/sysrq
+        echo s > /proc/sysrq-trigger
+        sleep 3
 
-    echo u > /proc/sysrq-trigger
-    sleep 3
-    echo b > /proc/sysrq-trigger
+        echo "Remounting filesystems as read-only..."
+        echo "Good-bye. Hope to see you after reboot!"
 
+        echo u > /proc/sysrq-trigger
+        sleep 3
+        echo b > /proc/sysrq-trigger
 
-    } < /dev/null >> "$log_file" 2>&1 &
+    } < /dev/null 2>&1 | { trap '' HUP PIPE; indent_stream >> "$log_file"; } &
 
     local bg_pid=$!
     disown "$bg_pid" # Remove from shell job control to prevent HUP cascade
 
-    # Stream the logs to the user until the background process finishes (or the system reboots)
-    tail -f "$log_file" --pid="$bg_pid" || true
+    # Stream the already-indented log directly to original stdout to avoid double indentation
+    local tail_fd=1
+    [ "${_INDENT_ACTIVE:-false}" = true ] && tail_fd="$ORIG_STDOUT_FD"
+    if tail --help 2>&1 | grep -q -- '--pid'; then
+        tail -n +1 -f --pid="$bg_pid" "$log_file" >&"$tail_fd" || true
+    else
+        tail -n +1 -f "$log_file" >&"$tail_fd" &
+        local tail_pid=$!
+        while kill -0 "$bg_pid" 2>/dev/null; do
+            sleep 1
+        done
+        kill "$tail_pid" 2>/dev/null || true
+        wait "$tail_pid" 2>/dev/null || true
+    fi
+
+    local restore_rc=0
+    [ -f "$rc_file" ] && restore_rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+    rm -f "$rc_file" 2>/dev/null || true
+    return "$restore_rc"
 }
 
 do_restore_stage() {
@@ -1475,7 +3059,7 @@ do_restore_stage() {
 
     local archive="${2:-}"
     if [ -z "$archive" ]; then
-        archive=$(select_archive)
+        archive=$(select_archive) || exit 1
     fi
 
     # Strip hidden carriage returns/whitespaces
@@ -1544,7 +3128,7 @@ do_restore_stage() {
     done
 
     local free_bytes
-    free_bytes=$(df -B1 "$check_dir" | awk 'NR==2 {print $4}')
+    free_bytes=$(df -P -B1 "$check_dir" | awk 'NR==2 {print $4}')
     
     # Add a 10% safety buffer for temporary files and Borg cache
     local buffered_bytes=$(( required_bytes + (required_bytes / 10) ))
@@ -1588,7 +3172,7 @@ do_clean_stage() {
 
     # 1. Clean directories explicitly tracked by the list file
     if [ -f "$list_file" ]; then
-        sort -u "$list_file" | while IFS= read -r s_dir; do
+        while IFS= read -r s_dir; do
             s_dir=$(echo "$s_dir" | xargs)
             if [ -n "$s_dir" ] && [ -f "$s_dir/.borg_stage_marker" ]; then
                 echo " -> Purging staging directory: $s_dir"
@@ -1598,7 +3182,7 @@ do_clean_stage() {
             elif [ -n "$s_dir" ] && [ -d "$s_dir" ]; then
                 echo " -> [WARNING] Directory $s_dir is missing safety '.borg_stage_marker'. Skipping."
             fi
-        done
+        done < <(sort -u "$list_file")
         rm -f "$list_file"
     fi
 
@@ -1627,13 +3211,13 @@ do_restore_delta() {
 
     echo "" >&2
     print_msg "Select BASELINE Archive (The 'From' state)"
-    local archive_a=$(select_archive)
+    local archive_a; archive_a=$(select_archive) || exit 1
     archive_a=$(echo -n "$archive_a" | tr -d '\r' | xargs)
     if [ -z "$archive_a" ]; then die "Archive selection resulted in an empty string. Aborting."; fi
 
     echo "" >&2
     print_msg "Select TARGET Archive (The 'To' state - Delta will be extracted from here)"
-    local archive_b=$(select_archive)
+    local archive_b; archive_b=$(select_archive) || exit 1
     archive_b=$(echo -n "$archive_b" | tr -d '\r' | xargs)
     if [ -z "$archive_b" ]; then die "Archive selection resulted in an empty string. Aborting."; fi
 
@@ -1692,7 +3276,7 @@ do_restore_delta() {
     local py_script="$stage_dir/.borg_parser.py"
     
     # Calculate the diff
-    borg diff ::"$archive_a" "$archive_b" > "$diff_out" || die "Borg diff failed. Aborting."
+    LC_ALL=C borg diff ::"$archive_a" "$archive_b" > "$diff_out" || die "Borg diff failed. Aborting."
 
     > "$pattern_file"
     > "$removed_list"
@@ -1704,7 +3288,7 @@ import sys, re
 pat_file, rm_file, diff_file = sys.argv[1:4]
 added = 0; mod = 0; rm = 0; seen = set()
 
-with open(diff_file, 'r') as f, open(pat_file, 'w') as p, open(rm_file, 'w') as r:
+with open(diff_file, 'r', encoding='utf-8', errors='surrogateescape') as f, open(pat_file, 'w', encoding='utf-8', errors='surrogateescape') as p, open(rm_file, 'w', encoding='utf-8', errors='surrogateescape') as r:
     for line in f:
         line = line.strip('\n')
         if not line: continue
@@ -1771,7 +3355,7 @@ print(f"{added} {mod} {rm}")
 EOF
 
     local counts
-    counts=$(python3 "$py_script" "$pattern_file" "$removed_list" "$diff_out")
+    counts=$(python3 "$py_script" "$pattern_file" "$removed_list" "$diff_out") || die "Failed to parse Borg diff output."
     read -r added_count mod_count rm_count <<< "$counts"
     local total_extract=$((added_count + mod_count))
 
@@ -1803,7 +3387,7 @@ EOF
         CONF_EXCLUDES+=("--exclude=$BORG_TMP_SWAP")
     fi
 
-    borg extract --sparse --patterns-from "$pattern_file" ::"$archive_b" || die "Extraction failed! Aborting."
+    borg extract --sparse --numeric-ids --patterns-from "$pattern_file" ::"$archive_b" || die "Extraction failed! Aborting."
 
     # Cleanup temporary routing files
     rm -f "$diff_out" "$pattern_file" "$py_script"
@@ -1830,7 +3414,7 @@ do_delete() {
     # 2. Allow the user to pick the exact archive to delete
     local archive="${2:-}"
     if [ -z "$archive" ]; then
-        archive=$(select_archive)
+        archive=$(select_archive) || exit 1
     fi
 
     # Strip hidden carriage returns/whitespaces
@@ -1882,9 +3466,11 @@ do_delete_all_but_last() {
     fi
 
     print_msg "Pruning repository to keep only the last archive..."
+    local prune_glob="*"
+    [ "$BORG_REPO" = "$CONF_REPO" ] && prune_glob="${CONF_ARCHIVE_PREFIX}*"
     borg prune \
         --list \
-        --glob-archives "${CONF_ARCHIVE_PREFIX}*" \
+        --glob-archives "$prune_glob" \
         --show-rc \
         --keep-last 1
     
@@ -1922,7 +3508,11 @@ check_fuse_dependency() {
             echo "fuse3 fuse3/setuid boolean $fuse_setuid" | debconf-set-selections 2>/dev/null || true
         fi
         apt-get update -qq && safe_apt_install fuse3
-        safe_apt_install python3-llfuse python3-pyfuse3 2>/dev/null || safe_apt_install python3-llfuse 2>/dev/null || true
+        if apt-cache show python3-pyfuse3 >/dev/null 2>&1; then
+            safe_apt_install python3-pyfuse3 || true
+        elif apt-cache show python3-llfuse >/dev/null 2>&1; then
+            safe_apt_install python3-llfuse || true
+        fi
         print_msg "FUSE and Python bindings installed successfully."
     fi
 }
@@ -1936,7 +3526,7 @@ do_mount() {
 
     local archive="${2:-}"
     if [ -z "$archive" ]; then
-        archive=$(select_archive)
+        archive=$(select_archive) || exit 1
     fi
     archive=$(echo -n "$archive" | tr -d '\r' | xargs)
     if [ -z "$archive" ]; then die "Archive selection resulted in an empty string. Aborting."; fi
@@ -1969,19 +3559,23 @@ do_unmount() {
         local valid_mounts=()
         while IFS= read -r m_dir; do
             m_dir=$(echo "$m_dir" | xargs)
-            if [ -n "$m_dir" ] && [ -d "$m_dir" ]; then
+            if [ -n "$m_dir" ] && [ -d "$m_dir" ] && mountpoint -q "$m_dir" 2>/dev/null; then
                 valid_mounts+=("$m_dir")
             fi
         done < /var/tmp/borg_mounts.list
         
-        printf "%s\n" "${valid_mounts[@]}" > /var/tmp/borg_mounts.list 2>/dev/null || true
-        mount_list=("${valid_mounts[@]}")
+        if [ "${#valid_mounts[@]}" -gt 0 ]; then
+            printf "%s\n" "${valid_mounts[@]}" > /var/tmp/borg_mounts.list 2>/dev/null || true
+            mount_list=("${valid_mounts[@]}")
+        else
+            : > /var/tmp/borg_mounts.list 2>/dev/null || true
+        fi
     fi
 
     # 2. Fallback: Dynamically detect active Borg/FUSE mount points if list file is empty
     if [ ${#mount_list[@]} -eq 0 ]; then
         mapfile -t detected_mounts < <(awk '$3 ~ /fuse\.borg/ || $2 ~ /borg_mount|borg_chroot/ {print $2}' /proc/mounts 2>/dev/null | sort -u)
-        for dm in "${detected_mounts[@]}"; do
+        for dm in "${detected_mounts[@]+"${detected_mounts[@]}"}"; do
             if [ -n "$dm" ] && [ -d "$dm" ]; then
                 mount_list+=("$dm")
             fi
@@ -2035,7 +3629,7 @@ do_unmount() {
     rmdir "$target" || echo "[WARNING] Could not remove $target. Is it empty?"
 
     if [ -f /var/tmp/borg_mounts.list ]; then
-        grep -v "^$target$" /var/tmp/borg_mounts.list > /var/tmp/borg_mounts.tmp 2>/dev/null || true
+        grep -Fxv -- "$target" /var/tmp/borg_mounts.list > /var/tmp/borg_mounts.tmp 2>/dev/null || true
         mv /var/tmp/borg_mounts.tmp /var/tmp/borg_mounts.list 2>/dev/null || true
     fi
     print_msg "Unmount complete."
@@ -2050,7 +3644,7 @@ do_chroot() {
 
     local archive="${2:-}"
     if [ -z "$archive" ]; then
-        archive=$(select_archive)
+        archive=$(select_archive) || exit 1
     fi
     archive=$(echo -n "$archive" | tr -d '\r' | xargs)
     if [ -z "$archive" ]; then die "Archive selection resulted in an empty string. Aborting."; fi
@@ -2095,6 +3689,7 @@ do_chroot() {
     local all_binds=("${system_binds[@]}" "${config_binds[@]}" "${session_binds[@]}")
     local unique_binds=()
     for bind in "${all_binds[@]}"; do
+        bind="${bind%/}"
         if [ -n "$bind" ]; then
             local exists=false
             for u in "${unique_binds[@]}"; do
@@ -2157,13 +3752,20 @@ do_chroot() {
     }
     
     # Catch interruptions to avoid stale mounts and maintain global swap cleanup mapping
-    trap 'cleanup_chroot; cleanup_temp_swap' EXIT INT TERM QUIT
+    trap 'cleanup_chroot; on_script_exit' EXIT
+    trap 'cleanup_chroot; on_script_exit; exit 130' INT TERM QUIT
 
     print_msg "Entering Chroot. Type 'exit' or press CTRL+D to leave."
-    chroot "$mount_dir" /bin/bash
+    sleep 0.05
+    if [ "${_INDENT_ACTIVE:-false}" = true ]; then
+        chroot "$mount_dir" /bin/bash >&"$ORIG_STDOUT_FD" 2>&"$ORIG_STDERR_FD"
+    else
+        chroot "$mount_dir" /bin/bash
+    fi
 
     # Restore original trap and execute cleanup normally
-    trap cleanup_temp_swap EXIT INT TERM QUIT
+    trap on_script_exit EXIT
+    trap 'on_script_exit; exit 130' INT TERM QUIT
     cleanup_chroot
 }
 
@@ -2173,11 +3775,12 @@ check_self_update() {
     
     if [ "$CONF_TARGET_MODE" = "local" ]; then
         local remote_script_path="${CONF_LOCAL_REPO_BASE}/${script_name}"
-        if [ -f "$remote_script_path" ] && [ "$remote_script_path" -nt "$0" ]; then
+        if [ -f "$remote_script_path" ] && [ "$remote_script_path" -nt "$SCRIPT_PATH" ]; then
             echo "Newer script version detected on local storage. Self-updating..."
-            cp -a "$remote_script_path" "$0"
+            cp -a "$remote_script_path" "$SCRIPT_PATH"
             echo "Self-update complete. Restarting action with the new script..."
-            exec "$0" "$@"
+            stop_auto_indent
+            exec "$SCRIPT_PATH" "$@"
         else
             print_msg "Update check: You are running the latest version."
         fi
@@ -2186,8 +3789,14 @@ check_self_update() {
 
     local repo_target="${CONF_REPO#*://}"
     repo_target="${repo_target%%/*}"
-    local borg_port="${repo_target##*:}"
-    local auth_host="${repo_target%:*}"
+    local borg_port auth_host
+    if [[ "$repo_target" == *":"* ]]; then
+        borg_port="${repo_target##*:}"
+        auth_host="${repo_target%:*}"
+    else
+        borg_port="22"
+        auth_host="$repo_target"
+    fi
     
     local ssh_user
     local ssh_host
@@ -2202,24 +3811,31 @@ check_self_update() {
     local remote_full_path="${CONF_REPO#*./}"
     local remote_base_dir=$(dirname "$remote_full_path")
     local remote_script_path="${remote_base_dir}/${script_name}"
+    if [ ! -f "$CONF_SSH_KEY" ]; then
+        return 0
+    fi
 
+    print_msg "Checking for script updates on Hetzner..."
     # Use rsync to check if remote is newer and needs downloading (-t preserves time, -u skips if local is newer)
     local needs_update
-    needs_update=$(rsync -ic --dry-run -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes -q" "${ssh_user}@${ssh_host}:${remote_script_path}" "$0" 2>/dev/null || true)
+    needs_update=$(rsync -itu --dry-run -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 -q" "${ssh_user}@${ssh_host}:${remote_script_path}" "$SCRIPT_PATH" 2>/dev/null || true)
     
     if [ -n "$needs_update" ]; then
         echo "Newer script version detected on Hetzner. Self-updating..."
-        local tmp_script="/tmp/borg_master_update_$$.sh"
+        local tmp_script
+        tmp_script=$(mktemp) && chmod 600 "$tmp_script"
         
+		
         # Download to temp file to prevent executing a half-written script
-        if rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -q" "${ssh_user}@${ssh_host}:${remote_script_path}" "$tmp_script" 2>/dev/null; then
+        if rsync -t -e "ssh -p $borg_port -i $CONF_SSH_KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 -q" "${ssh_user}@${ssh_host}:${remote_script_path}" "$tmp_script" 2>/dev/null; then
             if bash -n "$tmp_script"; then
-                cat "$tmp_script" > "$0"
-                touch -r "$tmp_script" "$0" # Sync timestamp exactly
-                chmod +x "$0"
+                cat "$tmp_script" > "$SCRIPT_PATH"
+                touch -r "$tmp_script" "$SCRIPT_PATH" # Sync timestamp exactly
+                chmod +x "$SCRIPT_PATH"
                 rm -f "$tmp_script"
                 echo "Self-update complete. Restarting action with the new script..."
-                exec "$0" "$@"
+                stop_auto_indent
+                exec "$SCRIPT_PATH" "$@"
             else
                 echo "Downloaded script failed syntax check! Aborting update."
                 rm -f "$tmp_script"
@@ -2232,6 +3848,10 @@ check_self_update() {
             print_msg "Update check: You are running the latest version."
     fi
 }
+
+if [ -n "${1:-}" ] && [ "${1:-}" != "help" ]; then
+    start_auto_indent
+fi
 
 if [ "${1:-}" != "install" ] && [ -n "${1:-}" ]; then
     check_self_update "$@"
@@ -2279,15 +3899,27 @@ case "${1:-}" in
 		echo "   delete-all-old         Permanently delete ALL backups except the single most recent one"
 		echo "   housekeeping           Clean up stale SSH keys and orphaned locks"
 		echo ""
-		echo "   restore-live"
-		echo "                         Restore the live system"
+		echo "   restore-live [options] [archive]"
+		echo "                         In-place bare-metal restore onto the running OS"
+		echo "                         (CONF_EXCLUDES paths are never staged or modified on /)"
+		echo "     --dry-run           Extract, heal, and simulate rsync without modifying /"
+		echo "     --no-reboot         Complete swap and GRUB repair, but skip SysRq reboot"
+		echo "     --stage-dir <path>  Use a custom staging directory (default: /restore_stage)"
+		echo "     --keep-host-kernel <mode>"
+		echo "                         Inject running host kernel/modules into restored OS"
+		echo "                         Options:  missing (default) | fallback | always | never"
+		echo "     --skip-ip-remap     Use when restoring onto the SAME server (skips prompt;"
+		echo "                         leaves OS network config, udev rules, services & SQL untouched)"
+		echo "     --force-space       Bypass pre-flight space check if exclusions reduce size"
+		echo "     --archive <name>    Specify archive name directly (skips selection menu)"
 		echo ""
 		echo "   restore-file [archive] [path]"
 		echo "                         Restore a single file or directory from a backup"
 		echo "                         If archive or path is omitted, an interactive selector opens"
 		echo ""
-		echo "   select-repo           Interactively choose a repository (local or Hetzner)"
-		echo "   select-archive        Interactively choose an archive"
+		echo "   restore-to-stage [archive]"
+		echo "                         Extract a full archive into an isolated staging directory"
+		echo "   clean-stage           Remove tracked temporary restore staging directories"
 		echo ""
 		echo "   restore-delta         Compare two backups and extract ONLY the changed/added files"
 		echo ""
